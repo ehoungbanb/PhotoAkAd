@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "api",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": ["-c", "cd backend && PHOTOAKAD_HOME=../demo/bibliotheque exec uv run uvicorn photoakad.api:make_app --factory --host 127.0.0.1 --port 8765"],
+      "port": 8765
+    },
+    {
+      "name": "app",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": ["-c", "cd frontend && exec npx ng serve --port 4300"],
+      "port": 4300
+    }
+  ]
+}

@@ -1,0 +1,264 @@
+import {
+  Component,
+  DestroyRef,
+  ElementRef,
+  Signal,
+  WritableSignal,
+  afterNextRender,
+  computed,
+  inject,
+  input,
+  signal,
+  viewChild,
+} from '@angular/core';
+import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
+import { EMPTY, catchError, debounce, distinctUntilChanged, map, switchMap, tap, timer } from 'rxjs';
+import { ApiService } from '../api.service';
+import { CropRect, DEFAULT_SETTINGS, EditSettings } from '../models';
+import { Handle, aspectRatio, dragRect, effectiveCrop } from '../geometry';
+import { Store } from '../store';
+
+export type CompareMode = 'apres' | 'rideau' | 'cote';
+
+interface RenderKey {
+  id: string;
+  settings: EditSettings;
+  size: number;
+  crop: boolean;
+  before: boolean;
+}
+
+/** Zone d'affichage : aperçu fidèle, comparaison avant/après, outil de recadrage. */
+@Component({
+  selector: 'app-viewer',
+  template: `
+    <div class="stage" #stage [class.zoomed]="zoom() === '100'" [class.busy]="busy()">
+      @if (mode() === 'cote' && !cropMode()) {
+        <div class="pair">
+          @for (side of sides; track side) {
+            <div class="frame" [style.width.px]="display().w" [style.height.px]="display().h">
+              @if (side === 'avant' ? beforeUrl() : afterUrl(); as src) {
+                <img [src]="src" [alt]="side" draggable="false" (load)="side === 'apres' && onLoad($event)" />
+              }
+              <span class="tag" [class.right]="side === 'apres'">{{ side === 'avant' ? 'Avant' : 'Après' }}</span>
+            </div>
+          }
+        </div>
+      } @else {
+        <div
+          class="frame"
+          [style.width.px]="display().w"
+          [style.height.px]="display().h"
+          (pointerdown)="splitStart($event)"
+          (pointermove)="splitMove($event)"
+          (pointerup)="splitting = false"
+        >
+          @if (afterUrl(); as src) {
+            <img class="after" [src]="src" alt="Après" draggable="false" (load)="onLoad($event)" />
+          }
+          @if (!cropMode()) {
+            @if (peek() && beforeUrl()) {
+              <img class="before" [src]="beforeUrl()" alt="Avant" draggable="false" />
+              <span class="tag">Avant</span>
+            } @else if (mode() === 'rideau' && beforeUrl()) {
+              <img
+                class="before"
+                [src]="beforeUrl()"
+                alt="Avant"
+                draggable="false"
+                [style.clip-path]="'inset(0 ' + (100 - split()) + '% 0 0)'"
+              />
+              <div class="divider" [style.left.%]="split()"><span></span></div>
+              <span class="tag">Avant</span>
+              <span class="tag right">Après</span>
+            } @else {
+              <span class="tag right">Après</span>
+            }
+          } @else if (cropRect(); as r) {
+            <div
+              class="crop-box"
+              [style.left.%]="r.x * 100"
+              [style.top.%]="r.y * 100"
+              [style.width.%]="r.w * 100"
+              [style.height.%]="r.h * 100"
+              (pointerdown)="cropStart($event, 'move')"
+              (pointermove)="cropMove($event)"
+              (pointerup)="cropEnd($event)"
+            >
+              <i class="third v1"></i><i class="third v2"></i><i class="third h1"></i><i class="third h2"></i>
+              @for (h of handles; track h) {
+                <b
+                  class="handle {{ h }}"
+                  [attr.aria-label]="'Poignée ' + h"
+                  (pointerdown)="cropStart($event, h)"
+                  (pointermove)="cropMove($event)"
+                  (pointerup)="cropEnd($event)"
+                ></b>
+              }
+            </div>
+          }
+        </div>
+      }
+    </div>
+  `,
+})
+export class Viewer {
+  private api = inject(ApiService);
+  private store = inject(Store);
+  private destroyRef = inject(DestroyRef);
+
+  readonly mode = input<CompareMode>('apres');
+  readonly zoom = input<'ajuster' | '100'>('ajuster');
+  readonly cropMode = input(false);
+  /** Affiche l'original tant que la touche « \\ » est enfoncée. */
+  readonly peek = input(false);
+
+  readonly sides = ['avant', 'apres'] as const;
+  readonly handles: Handle[] = ['nw', 'ne', 'sw', 'se'];
+
+  private stage = viewChild.required<ElementRef<HTMLElement>>('stage');
+  private avail = signal({ w: 800, h: 600 });
+  readonly natural = signal<{ w: number; h: number } | null>(null);
+  readonly afterUrl = signal<string | null>(null);
+  readonly beforeUrl = signal<string | null>(null);
+  readonly busy = signal(false);
+  readonly split = signal(50);
+  splitting = false;
+
+  private dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+
+  /** Taille demandée au moteur : adaptée à l'écran, 0 = pleine résolution. */
+  private size = computed(() => {
+    if (this.zoom() === '100') return 0;
+    const a = this.avail();
+    const px = Math.max(a.w, a.h) * this.dpr;
+    return Math.min(2048, Math.max(512, Math.ceil(px / 256) * 256));
+  });
+
+  readonly display = computed(() => {
+    const n = this.natural();
+    const a = this.avail();
+    if (!n) return { w: a.w, h: a.h };
+    if (this.zoom() === '100') return { w: n.w / this.dpr, h: n.h / this.dpr };
+    const boxW = this.mode() === 'cote' && !this.cropMode() ? (a.w - 16) / 2 : a.w;
+    const s = Math.min(boxW / n.w, a.h / n.h);
+    return { w: Math.floor(n.w * s), h: Math.floor(n.h * s) };
+  });
+
+  readonly cropRect = computed<CropRect | null>(() => {
+    const d = this.store.draft();
+    const n = this.natural();
+    if (!d || !n) return null;
+    return effectiveCrop(d.geometry.crop, d.geometry.aspect, n.w, n.h);
+  });
+
+  private afterKey = computed<RenderKey | null>(() => {
+    const id = this.store.currentId();
+    const d = this.store.draft();
+    if (!id || !d) return null;
+    const crop = !this.cropMode();
+    // en mode recadrage, l'image est rendue sans cadre : le cadre ne doit pas relancer le rendu
+    const settings = crop ? d : { ...d, geometry: { ...d.geometry, crop: null, aspect: 'libre' as const } };
+    return { id, settings, size: this.size(), crop, before: false };
+  });
+
+  /** L'« Avant » ne dépend que de la photo, du cadrage et de la taille. */
+  private beforeKey = computed<RenderKey | null>(() => {
+    const k = this.afterKey();
+    if (!k) return null;
+    return { ...k, settings: { ...DEFAULT_SETTINGS, geometry: k.settings.geometry }, before: true };
+  });
+
+  constructor() {
+    afterNextRender(() => {
+      const el = this.stage().nativeElement;
+      const ro = new ResizeObserver(() => this.avail.set({ w: el.clientWidth - 32, h: el.clientHeight - 32 }));
+      ro.observe(el);
+      this.destroyRef.onDestroy(() => ro.disconnect());
+    });
+    this.stream(this.afterKey, this.afterUrl, true);
+    this.stream(this.beforeKey, this.beforeUrl, false);
+  }
+
+  private stream(key: Signal<RenderKey | null>, target: WritableSignal<string | null>, track: boolean): void {
+    let lastId: string | null = null;
+    toObservable(key)
+      .pipe(
+        map((k) => (k ? { k, json: JSON.stringify(k) } : null)),
+        distinctUntilChanged((a, b) => a?.json === b?.json),
+        tap((x) => {
+          if (x && x.k.id !== lastId) {
+            lastId = x.k.id;
+            if (track) this.natural.set(null);
+          }
+        }),
+        debounce((x) => timer(x?.k.size === 0 ? 250 : 30)),
+        switchMap((x) => {
+          if (!x) return EMPTY;
+          if (track) this.busy.set(true);
+          const { id, settings, size, crop, before } = x.k;
+          return this.api.livePreview(id, settings, size, crop, before).pipe(catchError(() => EMPTY));
+        }),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe((blob) => {
+        const old = target();
+        target.set(URL.createObjectURL(blob));
+        if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
+        if (track) this.busy.set(false);
+      });
+  }
+
+  onLoad(ev: Event): void {
+    const img = ev.target as HTMLImageElement;
+    const n = this.natural();
+    if (!n || n.w !== img.naturalWidth || n.h !== img.naturalHeight) {
+      this.natural.set({ w: img.naturalWidth, h: img.naturalHeight });
+    }
+  }
+
+  // --- rideau avant/après ---------------------------------------------------
+  splitStart(ev: PointerEvent): void {
+    if (this.mode() !== 'rideau' || this.cropMode()) return;
+    this.splitting = true;
+    (ev.currentTarget as HTMLElement).setPointerCapture(ev.pointerId);
+    this.splitMove(ev);
+  }
+
+  splitMove(ev: PointerEvent): void {
+    if (!this.splitting) return;
+    const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+    this.split.set(Math.min(100, Math.max(0, ((ev.clientX - r.left) / r.width) * 100)));
+  }
+
+  // --- recadrage --------------------------------------------------------------
+  private drag: { handle: Handle; x: number; y: number; rect: CropRect } | null = null;
+
+  cropStart(ev: PointerEvent, handle: Handle): void {
+    const rect = this.cropRect();
+    if (!rect) return;
+    ev.stopPropagation();
+    (ev.target as HTMLElement).setPointerCapture(ev.pointerId);
+    this.drag = { handle, x: ev.clientX, y: ev.clientY, rect };
+  }
+
+  cropMove(ev: PointerEvent): void {
+    const n = this.natural();
+    const d = this.store.draft();
+    if (!this.drag || !n || !d) return;
+    ev.stopPropagation();
+    const disp = this.display();
+    const dx = (ev.clientX - this.drag.x) / disp.w;
+    const dy = (ev.clientY - this.drag.y) / disp.h;
+    const ratio = aspectRatio(d.geometry.aspect, n.w, n.h);
+    const rect = dragRect(this.drag.rect, this.drag.handle, dx, dy, ratio, n.w, n.h);
+    this.store.updateDraft((s) => (s.geometry.crop = rect));
+  }
+
+  cropEnd(ev: PointerEvent): void {
+    if (!this.drag) return;
+    ev.stopPropagation();
+    this.drag = null;
+    this.store.commit('Recadrage');
+  }
+}
