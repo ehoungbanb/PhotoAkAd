@@ -295,3 +295,38 @@ def test_api_visages_et_tri(client, imported):
     done = wait_job(client, job["id"])
     assert done["status"] == "termine"
     assert {p["pid"] for p in done["result"]["photos"]} == set(ids)
+
+
+# --- invariants CIE Lab de la retouche peau -----------------------------------------------
+def test_lab_conversion_conserve_forme_et_couleur():
+    rng = np.random.default_rng(42)
+    rgb = rng.uniform(0.08, 0.72, (24, 32, 3)).astype(np.float32)
+    linear = cm.decode(rgb)
+    lab = cm.p3_to_lab(linear)
+    back = cm.lab_to_p3(lab)
+    assert back.shape == linear.shape
+    assert np.max(np.abs(back - linear)) < 2e-5
+
+
+def test_retouche_peau_ne_change_pas_a_ni_b():
+    rng = np.random.default_rng(7)
+    encoded = rng.uniform(0.18, 0.68, (80, 80, 3)).astype(np.float32)
+    skin = np.ones((80, 80), np.float32)
+    settings = Skin(smooth=75, texture=0, blemishes=0, shine=0, glow=0, even=0)
+    out = portrait.skin_core(encoded, skin, skin, 80.0, settings)
+    before = cm.p3_to_lab(cm.decode(encoded))
+    after = cm.p3_to_lab(cm.decode(out))
+    assert np.max(np.abs(after[..., 1] - before[..., 1])) < 2e-3
+    assert np.max(np.abs(after[..., 2] - before[..., 2])) < 2e-3
+    assert np.mean(np.abs(after[..., 0] - before[..., 0])) > 1e-4
+
+
+def test_decomposition_trois_bandes_reconstruit_l_original():
+    rng = np.random.default_rng(11)
+    L = rng.uniform(25, 75, (64, 64)).astype(np.float32)
+    hard = np.ones_like(L)
+    low, middle, fine = portrait._bands(L, hard, 64.0)
+    reconstructed = low + middle + fine
+    assert np.allclose(reconstructed, L, atol=1e-5)
+    # La bande fine est conservée à l'identique par le principe de recomposition.
+    assert np.std(fine) > 0
