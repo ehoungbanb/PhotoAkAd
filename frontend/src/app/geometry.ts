@@ -80,3 +80,57 @@ export function dragRect(
   my = top ? fy - h : fy + h;
   return clampRect({ x: Math.min(fx, mx), y: Math.min(fy, my), w, h });
 }
+
+// --- points : original <-> image tournée / retournée / redressée (même règle que le moteur) ---
+type Affine = [number, number, number, number, number, number];
+
+interface Orientation {
+  angle: number;
+  quarter_turns: number;
+  flip_h: boolean;
+}
+
+/** Matrice de redressement (équivalent de cv2.getRotationMatrix2D(centre, -angle, échelle)). */
+function straightenMatrix(angle: number, w: number, h: number): Affine | null {
+  if (Math.abs(angle) < 1e-3) return null;
+  const a = (Math.abs(angle) * Math.PI) / 180;
+  const scale = Math.cos(a) + Math.max(w / h, h / w) * Math.sin(a);
+  const t = (-angle * Math.PI) / 180;
+  const al = scale * Math.cos(t);
+  const be = scale * Math.sin(t);
+  const cx = w / 2;
+  const cy = h / 2;
+  return [al, be, (1 - al) * cx - be * cy, -be, al, be * cx + (1 - al) * cy];
+}
+
+/** Point normalisé de l'original -> point normalisé dans l'image orientée (avant recadrage). */
+export function toOriented(x: number, y: number, g: Orientation, w: number, h: number): [number, number] {
+  for (let i = 0; i < ((g.quarter_turns % 4) + 4) % 4; i++) {
+    [x, y] = [1 - y, x];
+    [w, h] = [h, w];
+  }
+  if (g.flip_h) x = 1 - x;
+  const m = straightenMatrix(g.angle, w, h);
+  if (!m) return [x, y];
+  const px = x * w;
+  const py = y * h;
+  return [(m[0] * px + m[1] * py + m[2]) / w, (m[3] * px + m[4] * py + m[5]) / h];
+}
+
+/** Inverse : point normalisé dans l'image orientée -> point normalisé dans l'original.
+ *  `w`, `h` : dimensions de l'image orientée. */
+export function toOriginal(u: number, v: number, g: Orientation, w: number, h: number): [number, number] {
+  const m = straightenMatrix(g.angle, w, h);
+  let x = u;
+  let y = v;
+  if (m) {
+    const det = m[0] * m[4] - m[1] * m[3];
+    const px = u * w - m[2];
+    const py = v * h - m[5];
+    x = (m[4] * px - m[1] * py) / det / w;
+    y = (-m[3] * px + m[0] * py) / det / h;
+  }
+  if (g.flip_h) x = 1 - x;
+  for (let i = 0; i < ((g.quarter_turns % 4) + 4) % 4; i++) [x, y] = [y, 1 - x];
+  return [x, y];
+}

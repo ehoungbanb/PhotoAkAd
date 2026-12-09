@@ -14,8 +14,8 @@ import {
 import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
 import { EMPTY, catchError, debounce, distinctUntilChanged, map, switchMap, tap, timer } from 'rxjs';
 import { ApiService } from '../api.service';
-import { CropRect, DEFAULT_SETTINGS, EditSettings } from '../models';
-import { Handle, aspectRatio, dragRect, effectiveCrop } from '../geometry';
+import { CropRect, DEFAULT_SETTINGS, EditSettings, Point } from '../models';
+import { Handle, aspectRatio, dragRect, effectiveCrop, toOriginal } from '../geometry';
 import { Store } from '../store';
 
 export type CompareMode = 'apres' | 'rideau' | 'cote';
@@ -62,7 +62,25 @@ interface RenderKey {
           @if (afterUrl(); as src) {
             <img class="after" [src]="src" alt="Après" draggable="false" (load)="onLoad($event)" />
           }
-          @if (!cropMode()) {
+          @if (store.eraseMode() && !cropMode()) {
+            <svg
+              class="brush-layer"
+              [attr.viewBox]="'0 0 ' + display().w + ' ' + display().h"
+              (pointerdown)="eraseStart($event)"
+              (pointermove)="eraseMove($event)"
+              (pointerup)="eraseEnd($event)"
+              (pointerleave)="cursor.set(null)"
+              aria-label="Zone à effacer : peindre avec la souris"
+            >
+              @if (stroke().length) {
+                <polyline [attr.points]="strokePath()" [attr.stroke-width]="brushPx() * 2" />
+              }
+              @if (cursor(); as c) {
+                <circle [attr.cx]="c[0]" [attr.cy]="c[1]" [attr.r]="brushPx()" />
+              }
+            </svg>
+            <span class="tag right">Effacement</span>
+          } @else if (!cropMode()) {
             @if (peek() && beforeUrl()) {
               <img class="before" [src]="beforeUrl()" alt="Avant" draggable="false" />
               <span class="tag">Avant</span>
@@ -168,9 +186,11 @@ export class Viewer {
     const id = this.store.currentId();
     const d = this.store.draft();
     if (!id || !d) return null;
-    const crop = !this.cropMode();
-    // en mode recadrage, l'image est rendue sans cadre : le cadre ne doit pas relancer le rendu
-    const settings = crop ? d : { ...d, geometry: { ...d.geometry, crop: null, aspect: 'libre' as const } };
+    const crop = !this.cropMode() && !this.store.eraseMode();
+    // en mode recadrage ou effacement, l'image est rendue sans cadre : le cadre ne doit pas relancer le rendu
+    const settings = crop
+      ? d
+      : { ...d, geometry: { ...d.geometry, crop: null, aspect: 'libre' as const, follow_face: false } };
     return { id, settings, size: this.size(), crop, before: false, whole: false, hdr: this.hdr() };
   });
 
@@ -262,6 +282,57 @@ export class Viewer {
     if (!this.splitting) return;
     const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
     this.split.set(Math.min(100, Math.max(0, ((ev.clientX - r.left) / r.width) * 100)));
+  }
+
+  // --- pinceau d'effacement -----------------------------------------------------
+  /** Trait en cours, en pixels affichés. */
+  readonly stroke = signal<Point[]>([]);
+  readonly cursor = signal<Point | null>(null);
+  /** Rayon du pinceau en pixels affichés (rapporté au grand côté, comme le moteur). */
+  readonly brushPx = computed(() => {
+    const d = this.display();
+    return Math.max(1, this.store.brush() * Math.max(d.w, d.h));
+  });
+  readonly strokePath = computed(() => this.stroke().map((p) => `${p[0]},${p[1]}`).join(' '));
+
+  private local(ev: PointerEvent): Point {
+    const r = (ev.currentTarget as Element).getBoundingClientRect();
+    const d = this.display();
+    return [((ev.clientX - r.left) / r.width) * d.w, ((ev.clientY - r.top) / r.height) * d.h];
+  }
+
+  eraseStart(ev: PointerEvent): void {
+    ev.stopPropagation();
+    (ev.currentTarget as Element).setPointerCapture(ev.pointerId);
+    this.stroke.set([this.local(ev)]);
+  }
+
+  eraseMove(ev: PointerEvent): void {
+    const p = this.local(ev);
+    this.cursor.set(p);
+    const pts = this.stroke();
+    if (!pts.length) return;
+    const last = pts[pts.length - 1];
+    if (Math.hypot(p[0] - last[0], p[1] - last[1]) >= Math.max(2, this.brushPx() / 3)) this.stroke.set([...pts, p]);
+  }
+
+  eraseEnd(ev: PointerEvent): void {
+    ev.stopPropagation();
+    const pts = this.stroke();
+    const n = this.natural();
+    const d = this.store.draft();
+    this.stroke.set([]);
+    if (!pts.length || !n || !d) return;
+    const disp = this.display();
+    // affiché (image orientée, sans cadre) -> original
+    const points = pts.slice(0, 2000).map(
+      (p) => toOriginal(p[0] / disp.w, p[1] / disp.h, d.geometry, n.w, n.h).map((v) => Math.round(v * 1e5) / 1e5) as Point,
+    );
+    const radius = Math.min(0.3, this.store.brush());
+    this.store.updateDraft((s) => {
+      if (s.erase.strokes.length < 200) s.erase.strokes.push({ points, radius });
+    });
+    void this.store.commit('Effacement');
   }
 
   // --- recadrage --------------------------------------------------------------

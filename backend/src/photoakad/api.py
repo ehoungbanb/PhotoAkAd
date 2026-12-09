@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import apple, pipeline
+from . import apple, models, pipeline
 from .catalog import Catalog
 from .config import PROXY_SIZE, Paths, default_paths
 from .export import ExportOptions, default_dest, start_export
@@ -88,6 +88,10 @@ class ApplyRequest(BaseModel):
     preset_id: str | None = None
 
 
+class PhotoIds(BaseModel):
+    photo_ids: list[str] = Field(min_length=1)
+
+
 class ExportRequest(BaseModel):
     photo_ids: list[str]
     options: ExportOptions
@@ -130,6 +134,7 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
             "hues": list(HUES),
             "defaults": EditSettings().model_dump(),
             "hdr": apple.available(),
+            "models": {k: models.available(k) for k in models.FILES},
         }
 
     def _osascript(script: str) -> dict:
@@ -219,6 +224,12 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
             "kind": meta["kind"], "hdr": bool(meta.get("hdr")),
             "raw_auto": bool(fit), "de_standard": fit.get("de_standard"), "de_auto": fit.get("de_auto"),
         }
+
+    @app.get("/api/photos/{pid}/visages")
+    def photo_faces(pid: str) -> dict:
+        """Visages trouvés (pour les réglages par personne) ; analyse calculée au premier appel."""
+        photo_or_404(pid)
+        return library.faces_info(pid)
 
     @app.post("/api/photos/{pid}/balance-auto")
     def auto_balance(pid: str) -> dict:
@@ -361,6 +372,12 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return job.to_dict()
+
+    @app.post("/api/tri")
+    def start_cull(req: PhotoIds) -> dict:
+        for pid in req.photo_ids:
+            photo_or_404(pid)
+        return library.start_cull(req.photo_ids).to_dict()
 
     @app.get("/api/taches/{jid}")
     def job_status(jid: str) -> dict:

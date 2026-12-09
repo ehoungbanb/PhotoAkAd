@@ -1,12 +1,12 @@
 import { Component, computed, inject, input, linkedSignal, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from './api.service';
-import { ExportOptions, HarmonizeResult, MODULE_LABELS, ModuleKey } from './models';
+import { CullResult, ExportOptions, HarmonizeResult, MODULE_LABELS, ModuleKey } from './models';
 import { Store } from './store';
 
 const MODULE_KEYS = Object.keys(MODULE_LABELS) as ModuleKey[];
-/** Par défaut : toute la couleur, sans le cadrage (propre à chaque photo). */
-const COLOR_MODULES = MODULE_KEYS.filter((m) => m !== 'geometry');
+/** Par défaut : tout sauf le cadrage et l'effacement (propres à chaque photo). */
+const COLOR_MODULES = MODULE_KEYS.filter((m) => m !== 'geometry' && m !== 'erase');
 
 @Component({
   selector: 'app-folder-field',
@@ -346,6 +346,109 @@ export class HarmonizeDialog {
     } finally {
       this.busy.set(false);
     }
+  }
+
+  close(): void {
+    this.store.dialog.set(null);
+  }
+}
+
+@Component({
+  selector: 'app-cull-dialog',
+  template: `
+    <div class="modal-backdrop" (click)="close()">
+      <div class="modal wide" (click)="$event.stopPropagation()">
+        <h2>Tri automatique</h2>
+        <p class="hint">
+          Repère les photos floues, les yeux fermés et les doublons (la plus nette de chaque groupe est gardée).
+          Rien n'est supprimé : tu choisis ce qui est rejeté.
+        </p>
+        @if (!results()) {
+          <p>{{ running() ? 'Analyse en cours…' : targets().length + ' photo(s) à trier.' }}</p>
+          <div class="actions">
+            <button (click)="close()">Annuler</button>
+            <button class="primary" [disabled]="running() || !targets().length" (click)="run()">Lancer le tri</button>
+          </div>
+        } @else {
+          <p>
+            {{ results()!.length }} photo(s) : {{ count('floue') }} floue(s), {{ count('yeux fermés') }} yeux fermés,
+            {{ count('doublon') }} doublon(s) moins bons.
+          </p>
+          <label class="check"><input type="checkbox" [checked]="rejectBlur()" (change)="rejectBlur.set(!rejectBlur())" /> Rejeter les floues</label>
+          <label class="check"><input type="checkbox" [checked]="rejectBlink()" (change)="rejectBlink.set(!rejectBlink())" /> Rejeter les yeux fermés</label>
+          <label class="check"><input type="checkbox" [checked]="rejectDup()" (change)="rejectDup.set(!rejectDup())" /> Rejeter les doublons moins bons</label>
+          <label class="check"><input type="checkbox" [checked]="pickBest()" (change)="pickBest.set(!pickBest())" /> Retenir la meilleure de chaque groupe</label>
+          <div class="cull-list">
+            @for (r of results(); track r.pid) {
+              <figure [class.bad]="rejected().has(r.pid)" [class.best]="r.group >= 0 && r.best">
+                @if (photo(r.pid); as p) { <img [src]="api.thumbUrl(p)" [alt]="p.filename" /> }
+                <figcaption>
+                  {{ photo(r.pid)?.filename }}<br />
+                  netteté {{ (r.sharpness * 100).toFixed(0) }} %
+                  @if (r.reasons.length) { · {{ r.reasons.join(', ') }} }
+                </figcaption>
+              </figure>
+            }
+          </div>
+          <div class="actions">
+            <button (click)="close()">Fermer</button>
+            <button class="primary" (click)="apply()">Appliquer ({{ rejected().size }} rejet(s))</button>
+          </div>
+        }
+      </div>
+    </div>
+  `,
+})
+export class CullDialog {
+  readonly store = inject(Store);
+  readonly api = inject(ApiService);
+  readonly running = signal(false);
+  readonly targets = computed(() => {
+    const sel = this.store.selectedIds().filter((id) => this.store.readyIds().includes(id));
+    return sel.length > 1 ? sel : this.store.readyIds();
+  });
+  readonly results = computed<CullResult[] | null>(() => this.store.cullResults());
+  readonly rejectBlur = signal(true);
+  readonly rejectBlink = signal(true);
+  readonly rejectDup = signal(true);
+  readonly pickBest = signal(false);
+  readonly rejected = computed(() => {
+    const out = new Set<string>();
+    for (const r of this.results() ?? []) {
+      if ((this.rejectBlur() && r.reasons.includes('floue')) || (this.rejectBlink() && r.eyes_closed) ||
+        (this.rejectDup() && r.reasons.includes('doublon'))) out.add(r.pid);
+    }
+    return out;
+  });
+
+  constructor() {
+    this.store.cullResults.set(null);
+  }
+
+  photo(pid: string) {
+    return this.store.photos().find((p) => p.id === pid);
+  }
+
+  count(reason: string): number {
+    return (this.results() ?? []).filter((r) => r.reasons.includes(reason)).length;
+  }
+
+  async run(): Promise<void> {
+    this.running.set(true);
+    try {
+      await this.store.cull(this.targets());
+    } finally {
+      this.running.set(false);
+    }
+  }
+
+  async apply(): Promise<void> {
+    const rej = [...this.rejected()];
+    const pick = this.pickBest()
+      ? (this.results() ?? []).filter((r) => r.group >= 0 && r.best && !this.rejected().has(r.pid)).map((r) => r.pid)
+      : [];
+    await this.store.applyCull(rej, pick);
+    this.close();
   }
 
   close(): void {

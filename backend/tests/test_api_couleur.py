@@ -152,4 +152,4 @@ def test_reglages_v1_relus_et_migres(client, imported):
            "history": [{"label": "Original", "at": "x", "settings": v1}], "cursor": 0}
     lib.write_text(json.dumps(doc))
     s = client.get(f"/api/photos/{pid}").json()["settings"]
-    assert s["version"] == 2 and s["light"]["exposure"] == 1.0
+    assert s["version"] == 3 and s["light"]["exposure"] == 1.0

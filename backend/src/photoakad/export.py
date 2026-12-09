@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import re
 import threading
 from datetime import date
@@ -68,8 +70,9 @@ def export_one(library: "Library", pid: str, opts: ExportOptions, out_path: Path
         src = library.full_source(pid)
         want_hdr = opts.hdr and opts.format in ("jpeg", "heic") and src.gain is not None and apple.available()
         if not want_hdr:
-            src = pipeline.Source(src.image, None, src.kind, src.raw_fit)
-        out = pipeline.render_full(src, library.catalog.settings(pid))
+            src = replace(src, gain=None)
+        settings = library.catalog.settings(pid)
+        out = pipeline.render_full(library.attach(pid, src, settings), settings)
         stack = out.image if out.gain is None else np.dstack([out.image, out.gain])
         if opts.social != "aucun":
             stack = pipeline.social_crop(stack, opts.social)

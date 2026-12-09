@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from . import apple, autocolor, imaging, pipeline, rawprofile
+from . import apple, autocolor, cull, faces, imaging, models, pipeline, rawprofile
 from .catalog import Catalog, file_sha256
 from .config import PROXY_SIZE, THUMB_SIZE, Paths
 from .jobs import Job, JobManager
 from .settings import Detail, EditSettings, Grain
+
+
+ANALYSIS_VERSION = 1
+
+
+def _npz(seg: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    np.savez_compressed(buf, seg=seg)
+    return buf.getvalue()
 
 
 class _LRU:
@@ -45,6 +56,9 @@ class Library:
         self.paths, self.catalog, self.jobs = paths, catalog, jobs
         self._proxies = _LRU(8)
         self._full = _LRU(2)
+        self._analyses = _LRU(64)
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
 
     # --- import ---------------------------------------------------------------
     @staticmethod
@@ -107,6 +121,75 @@ class Library:
     def _meta_path(self, pid: str) -> Path:
         return self.paths.proxies / f"{pid}.json"
 
+    def _faces_path(self, pid: str) -> Path:
+        return self.paths.proxies / f"{pid}.faces.json"
+
+    def _seg_path(self, pid: str) -> Path:
+        return self.paths.proxies / f"{pid}.seg.npz"
+
+    # --- analyse (visages, segmentation, corps) ---------------------------------
+    def analysis(self, pid: str) -> faces.Analysis | None:
+        """Calculée une fois sur l'aperçu de travail, gardée sur disque. None si les modèles manquent."""
+        cached = self._analyses.get(pid)
+        if cached is not None:
+            return cached
+        with self._analysis_lock(pid):
+            cached = self._analyses.get(pid)
+            if cached is not None:
+                return cached
+            fj, fs = self._faces_path(pid), self._seg_path(pid)
+            an = None
+            if fj.exists() and fs.exists():
+                try:
+                    data = json.loads(fj.read_text("utf-8"))
+                    if data.get("v") == ANALYSIS_VERSION:
+                        an = faces.Analysis.from_json(data, np.load(fs)["seg"])
+                except Exception:  # cache abîmé : on recalcule
+                    an = None
+            if an is None:
+                if not (models.available("face") and models.available("segment")):
+                    return None
+                an = faces.analyze(self.source(pid).image)
+                fs.write_bytes(_npz(an.seg))
+                fj.write_text(json.dumps({"v": ANALYSIS_VERSION, **an.to_json()}), "utf-8")
+            self._analyses.put(pid, an)
+            return an
+
+    def _analysis_lock(self, pid: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._locks.setdefault(pid, threading.Lock())
+
+    def faces_info(self, pid: str) -> dict:
+        """Visages trouvés (cadres normalisés dans l'original, de gauche à droite) et personnes (corps)."""
+        an = self.analysis(pid)
+        if an is None:
+            return {"available": False, "faces": [], "people": 0}
+        return {
+            "available": True,
+            "faces": [
+                {"index": i, "box": [round(v, 4) for v in f.box()], "eyes_closed": max(f.blink) > cull.BLINK}
+                for i, f in enumerate(an.faces)
+            ],
+            "people": len(an.poses),
+        }
+
+    def start_cull(self, pids: list[str]) -> Job:
+        """Tri automatique d'une sélection : netteté, yeux fermés, doublons."""
+
+        def run(job: Job) -> None:
+            def one(pid: str) -> cull.Score:
+                return cull.score(pid, imaging.resize_max(self.source(pid).image, 1024), self.analysis(pid))
+
+            scores = [s for s in self.jobs.map(job, pids, one) if s is not None]
+            job.result = {"photos": [s.to_json() for s in cull.cull(scores)]}
+
+        return self.jobs.start("tri", f"Tri de {len(pids)} photo(s)", run)
+
+    def attach(self, pid: str, src: pipeline.Source, settings: EditSettings) -> pipeline.Source:
+        """Ajoute à la source ce dont les réglages ont besoin (analyse, identifiant pour les caches)."""
+        an = self.analysis(pid) if pipeline.needs_analysis(settings) else None
+        return replace(src, analysis=an, key=pid)
+
     def thumb_path(self, pid: str) -> Path:
         return self.paths.thumbs / f"{pid}.jpg"
 
@@ -162,20 +245,20 @@ class Library:
     def write_thumb(self, pid: str, settings: EditSettings | None = None) -> None:
         settings = settings or self.catalog.settings(pid)
         src = self.source(pid)
-        small = pipeline.Source(
-            imaging.resize_max(src.image, THUMB_SIZE * 2), None, src.kind, src.raw_fit
-        )
+        small = replace(self.attach(pid, src, settings), image=imaging.resize_max(src.image, THUMB_SIZE * 2), gain=None)
         out = imaging.resize_max(pipeline.render(small, settings), THUMB_SIZE)
         self.thumb_path(pid).write_bytes(imaging.encode_preview_jpeg(out, 82))
 
     def forget(self, pid: str) -> None:
         for f in (
             self.proxy_path(pid), self._gain_path(pid), self._meta_path(pid),
+            self._faces_path(pid), self._seg_path(pid),
             self.paths.proxies / f"{pid}.png", self.thumb_path(pid), self.paths.edits / f"{pid}.json",
         ):
             f.unlink(missing_ok=True)
         self._proxies.drop(pid)
         self._full.drop(pid)
+        self._analyses.drop(pid)
 
     # --- rendu ----------------------------------------------------------------
     def render_jpeg(
@@ -201,13 +284,14 @@ class Library:
             gain = None
             if src.gain is not None and hdr:
                 gain = cv2.resize(src.gain, (scale_img.shape[1], scale_img.shape[0]), interpolation=cv2.INTER_AREA)
-            src = pipeline.Source(scale_img, gain, src.kind, src.raw_fit)
+            src = replace(src, image=scale_img, gain=gain)
         elif not hdr:
-            src = pipeline.Source(src.image, None, src.kind, src.raw_fit)
+            src = replace(src, gain=None)
         settings = settings or self.catalog.settings(pid)
         if before:
             # pour un RAW, l'« avant » est le rendu de l'appareil (profil Auto par défaut)
             settings = EditSettings() if whole else EditSettings(geometry=settings.geometry)
+        src = self.attach(pid, src, settings)
         out = pipeline.render_full(src, settings, do_crop=do_crop)
         quality = 90 if size == 0 else 86
         if hdr and out.gain is not None and apple.available():

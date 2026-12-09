@@ -7,6 +7,10 @@ les curseurs simples de 0 à 100. La valeur par défaut = « pas d'effet ».
 Version 2 (Phase 2) : le module provisoire « base » est remplacé par les modules
 Balance des blancs, Lumière, Couleur, Courbes, Étalonnage, Look, Détail et Grain.
 Les réglages version 1 sont convertis automatiquement à la lecture.
+
+Version 3 (Phases 3 et 4) : retouche du visage (peau, yeux et dents, maquillage ; mêmes réglages
+pour tous les visages, ou par personne si on le choisit), cheveux, effacement au pinceau,
+visage et corps, fond, cadrage qui suit le visage. Les réglages v2 restent valables tels quels.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 Aspect = Literal["original", "libre", "1:1", "4:5", "5:4", "2:3", "3:2", "9:16", "16:9"]
 Profile = Literal["auto", "neutre", "standard", "vif", "portrait"]
@@ -151,6 +155,108 @@ class GeometrySettings(_Module):
     flip_h: bool = False
     aspect: Aspect = "original"
     crop: CropRect | None = None
+    # cadrage qui suit le visage : le cadre est recalculé sur chaque photo (synchronisable sur un lot)
+    follow_face: bool = False
+    face_size: float = _uni("Taille du visage dans le cadre", 30.0)
+    face_x: float = Field(0.5, ge=0, le=1, description="Position horizontale du visage")
+    face_y: float = Field(0.3, ge=0, le=1, description="Hauteur des yeux dans le cadre")
+
+
+# --- Phase 3 : retouche du visage -------------------------------------------------------
+class Skin(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    blemishes: float = _uni("Imperfections")
+    keep_moles: bool = True
+    smooth: float = _uni("Lissage")
+    texture: float = _bi("Texture")
+    shine: float = _uni("Brillance")
+    dark_circles: float = _uni("Cernes")
+    wrinkles: float = _uni("Rides (front, lion, yeux)")
+    folds: float = _uni("Sillons")
+    neck: float = _uni("Cou")
+    glow: float = _uni("Éclat")
+    even: float = _uni("Teint uniforme")
+    # part de la retouche de peau appliquée au cou et au corps (même réglages que le visage)
+    body: float = _uni("Cou et corps", 100.0)
+
+
+class EyesTeeth(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    whites: float = _uni("Blanc des yeux")
+    iris: float = _uni("Éclat de l'iris")
+    teeth: float = _uni("Dents")
+
+
+class Makeup(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    lips: float = _uni("Lèvres")
+    lips_color: str = Field("#a33a3f", pattern=r"^#[0-9a-fA-F]{6}$")
+    shadow: float = _uni("Fard à paupières")
+    shadow_color: str = Field("#8a6650", pattern=r"^#[0-9a-fA-F]{6}$")
+    liner: float = _uni("Eyeliner")
+    blush: float = _uni("Blush")
+    blush_color: str = Field("#c96a5a", pattern=r"^#[0-9a-fA-F]{6}$")
+    contour: float = _uni("Contouring")
+    highlight: float = _uni("Hautes lumières")
+
+
+class FaceAdjust(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    skin: Skin = Field(default_factory=Skin)
+    eyes: EyesTeeth = Field(default_factory=EyesTeeth)
+    makeup: Makeup = Field(default_factory=Makeup)
+
+
+class Portrait(_Module):
+    """Mêmes réglages pour tous les visages ; par personne seulement si `per_person`."""
+
+    everyone: FaceAdjust = Field(default_factory=FaceAdjust)
+    per_person: bool = False
+    people: dict[str, FaceAdjust] = Field(default_factory=dict)  # « 1 », « 2 »… de gauche à droite
+
+    def for_face(self, index: int) -> FaceAdjust:
+        if self.per_person:
+            return self.people.get(str(index + 1), self.everyone)
+        return self.everyone
+
+
+class Hair(_Module):
+    flyaways: float = _uni("Mèches rebelles")
+    smooth: float = _uni("Lissage")
+    shine: float = _uni("Brillance")
+    grey: float = _uni("Foncer les reflets gris")
+
+
+class Stroke(BaseModel):
+    points: list[Point] = Field(min_length=1, max_length=2000)  # normalisés, dans l'original
+    radius: float = Field(gt=0, le=0.3)  # rapporté au grand côté de l'image
+
+
+class Erase(_Module):
+    strokes: list[Stroke] = Field(default_factory=list, max_length=200)
+
+
+# --- Phase 4 : visage et corps, fond ----------------------------------------------------
+class Reshape(_Module):
+    eyes: float = _bi("Taille des yeux")
+    nose: float = _bi("Largeur du nez")
+    jaw: float = _bi("Mâchoire")
+    chin: float = _bi("Menton")
+    face: float = _bi("Visage")
+    shoulders: float = _bi("Épaules")
+    waist: float = _bi("Taille")
+    hips: float = _bi("Hanches")
+    arms: float = _bi("Bras")
+    legs: float = _bi("Longueur des jambes")
+
+
+class Background(_Module):
+    clean: float = _uni("Nettoyer le fond")
+    lum: float = _bi("Luminosité du fond")
+    sat: float = _bi("Saturation du fond")
+    replace: bool = False
+    color: str = Field("#f3f0ea", pattern=r"^#[0-9a-fA-F]{6}$")
+    shadows: float = _uni("Ombres gardées", 70.0)
 
 
 class EditSettings(BaseModel):
@@ -166,6 +272,11 @@ class EditSettings(BaseModel):
     detail: Detail = Field(default_factory=Detail)
     grain: Grain = Field(default_factory=Grain)
     geometry: GeometrySettings = Field(default_factory=GeometrySettings)
+    portrait: Portrait = Field(default_factory=Portrait)
+    hair: Hair = Field(default_factory=Hair)
+    erase: Erase = Field(default_factory=Erase)
+    reshape: Reshape = Field(default_factory=Reshape)
+    background: Background = Field(default_factory=Background)
 
     @model_validator(mode="before")
     @classmethod
@@ -203,6 +314,11 @@ MODULES: dict[str, str] = {
     "detail": "Détail",
     "grain": "Grain",
     "geometry": "Recadrage et rotation",
+    "portrait": "Retouche du visage",
+    "hair": "Cheveux",
+    "erase": "Effacement",
+    "reshape": "Visage et corps",
+    "background": "Fond",
 }
 
 

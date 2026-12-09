@@ -16,6 +16,7 @@ import { Store } from '../store';
 import { CurveEditor } from '../ui/curve';
 import { Histogram } from '../ui/histogram';
 import { Slider } from '../ui/slider';
+import { RetouchPanels } from './retouch';
 import { CompareMode, Viewer } from './viewer';
 
 interface SliderDef {
@@ -53,7 +54,7 @@ const HUE_DOTS: Record<Hue, string> = {
 
 @Component({
   selector: 'app-editor',
-  imports: [Viewer, Slider, CurveEditor, Histogram],
+  imports: [Viewer, Slider, CurveEditor, Histogram, RetouchPanels],
   template: `
     <div class="editor">
       <div class="toolbar">
@@ -73,7 +74,7 @@ const HUE_DOTS: Record<Hue, string> = {
         <span class="spacer"></span>
         <div class="seg" role="group" aria-label="Comparaison">
           @for (m of modes; track m.key) {
-            <button [class.on]="mode() === m.key" (click)="mode.set(m.key)" [disabled]="cropMode()">{{ m.label }}</button>
+            <button [class.on]="mode() === m.key" (click)="mode.set(m.key)" [disabled]="cropMode() || store.eraseMode()">{{ m.label }}</button>
           }
         </div>
         <div class="seg" role="group" aria-label="Zoom">
@@ -288,6 +289,8 @@ const HUE_DOTS: Record<Hue, string> = {
               }
             </section>
 
+            <app-retouch-panels />
+
             <!-- Géométrie -->
             <section [class.closed]="!isOpen('geometry')">
               <header>
@@ -312,6 +315,19 @@ const HUE_DOTS: Record<Hue, string> = {
                 </div>
                 <app-slider label="Redressement" [value]="d.geometry.angle" [min]="-45" [max]="45" [step]="0.1" unit="°"
                   (changing)="set('geometry', 'angle', $event)" (changed)="done('Redressement')" />
+                <label class="check">
+                  <input type="checkbox" [checked]="d.geometry.follow_face" (change)="setFollow($any($event.target).checked)" />
+                  Cadrage qui suit le visage
+                </label>
+                @if (d.geometry.follow_face) {
+                  <p class="hint">Le cadre est recalculé sur chaque photo : synchronise-le sur le lot pour des visages à la même place.</p>
+                  <app-slider label="Taille du visage" [value]="d.geometry.face_size" [min]="5" [max]="100" unit=" %" [defaultValue]="30"
+                    (changing)="set('geometry', 'face_size', $event)" (changed)="done('Taille du visage dans le cadre')" />
+                  <app-slider label="Hauteur des yeux" [value]="pct(d.geometry.face_y)" [min]="0" [max]="100" unit=" %" [defaultValue]="30"
+                    (changing)="set('geometry', 'face_y', $event / 100)" (changed)="done('Hauteur des yeux')" />
+                  <app-slider label="Position horizontale" [value]="pct(d.geometry.face_x)" [min]="0" [max]="100" unit=" %" [defaultValue]="50"
+                    (changing)="set('geometry', 'face_x', $event / 100)" (changed)="done('Position du visage')" />
+                }
               }
             </section>
 
@@ -540,6 +556,19 @@ export class Editor {
     void this.store.commit(`Format ${a === 'original' ? 'original' : a}`);
   }
 
+  pct(v: number): number {
+    return Math.round(v * 100);
+  }
+
+  setFollow(on: boolean): void {
+    this.cropMode.set(false);
+    this.store.updateDraft((s) => {
+      s.geometry.follow_face = on;
+      if (on && s.geometry.aspect === 'original') s.geometry.aspect = '4:5';
+    });
+    void this.store.commit(on ? 'Cadrage qui suit le visage' : 'Cadrage libre');
+  }
+
   turn(dir: 1 | -1): void {
     this.store.updateDraft((s) => {
       s.geometry.quarter_turns = (s.geometry.quarter_turns + dir + 4) % 4;
@@ -591,6 +620,7 @@ export class Editor {
     else if (ev.key === '\\') this.peek.set(true);
     else if (ev.key === 'Escape') {
       if (this.store.pipette()) this.store.pipette.set(false);
+      else if (this.store.eraseMode()) this.store.eraseMode.set(false);
       else if (this.cropMode()) this.cropMode.set(false);
     }
   }

@@ -18,6 +18,8 @@ import { Filter, Store } from '../store';
           @if (store.selectedIds().length) { · {{ store.selectedIds().length }} sélectionnée(s) }
         </span>
         <span class="spacer"></span>
+        <button (click)="store.dialog.set('cull')" [disabled]="store.readyIds().length < 2"
+          title="Floues, yeux fermés, doublons : propose des rejets, tu décides">Trier…</button>
         <button (click)="store.selectAll()">Tout sélectionner</button>
         <button (click)="store.selectNone()" [disabled]="!store.selectedIds().length">Désélectionner</button>
         <button class="primary" (click)="openFirst()" [disabled]="!store.readyIds().length">Retoucher</button>

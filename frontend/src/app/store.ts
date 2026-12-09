@@ -2,7 +2,9 @@ import { Injectable, computed, inject, signal } from '@angular/core';
 import { ApiService } from './api.service';
 import {
   Collection,
+  CullResult,
   EditSettings,
+  FacesInfo,
   EditState,
   ExportOptions,
   HarmonizeResult,
@@ -19,7 +21,7 @@ import {
 import { SelectionState, clickSelect } from './selection';
 
 export type View = 'bibliotheque' | 'retouche';
-export type Dialog = 'import' | 'export' | 'sync' | 'preset' | 'harmonize' | null;
+export type Dialog = 'import' | 'export' | 'sync' | 'preset' | 'harmonize' | 'cull' | null;
 export type Filter = 'toutes' | 'retenues' | 'non-rejetees' | 'retouchees';
 
 /** État global de l'application (signaux Angular). */
@@ -52,6 +54,13 @@ export class Store {
   /** Pipette de balance des blancs active. */
   readonly pipette = signal(false);
   readonly luts = signal<Lut[]>([]);
+  /** Visages de la photo ouverte (réglages par personne). */
+  readonly faces = signal<FacesInfo | null>(null);
+  /** Pinceau d'effacement actif ; rayon rapporté au grand côté de l'image. */
+  readonly eraseMode = signal(false);
+  readonly brush = signal(0.02);
+  /** Résultat du dernier tri automatique. */
+  readonly cullResults = signal<CullResult[] | null>(null);
   readonly harmonizeResult = signal<HarmonizeResult | null>(null);
 
   readonly collection = computed(() => this.collections().find((c) => c.id === this.collectionId()) ?? null);
@@ -162,10 +171,17 @@ export class Store {
     if (!this.selection().selected.has(id)) this.selection.set({ selected: new Set([id]), anchor: id });
     this.view.set('retouche');
     this.pipette.set(false);
+    this.eraseMode.set(false);
+    this.faces.set(null);
     const [data, source] = await Promise.all([this.api.photo(id), this.api.source(id).catch(() => null)]);
     if (this.currentId() !== id) return;
     this.source.set(source);
     this.setEdit(data);
+    // analyse des visages en arrière-plan (calculée une fois, gardée en cache)
+    this.api
+      .faces(id)
+      .then((f) => this.currentId() === id && this.faces.set(f))
+      .catch(() => null);
   }
 
   async step(delta: number): Promise<void> {
@@ -272,6 +288,22 @@ export class Store {
   async rate(ids: string[], patch: { rating?: number; flag?: -1 | 0 | 1 }): Promise<void> {
     await Promise.all(ids.map((id) => this.api.patchPhoto(id, patch)));
     ids.forEach((id) => this.patchLocal(id, patch as Partial<Photo>));
+  }
+
+  // --- tri automatique -------------------------------------------------------
+  async cull(photoIds: string[]): Promise<void> {
+    this.cullResults.set(null);
+    const job = await this.api.cull(photoIds);
+    const done = await this.follow(job);
+    const photos = (done.result as { photos?: CullResult[] }).photos ?? [];
+    this.cullResults.set(photos);
+  }
+
+  /** Applique les suggestions du tri : rejette les photos choisies, retient les meilleures. */
+  async applyCull(reject: string[], pick: string[]): Promise<void> {
+    if (reject.length) await this.rate(reject, { flag: -1 });
+    if (pick.length) await this.rate(pick, { flag: 1 });
+    this.notify(`${reject.length} rejetée(s), ${pick.length} retenue(s)`);
   }
 
   // --- presets & synchronisation ---------------------------------------------

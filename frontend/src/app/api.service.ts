@@ -6,6 +6,7 @@ import {
   EditSettings,
   EditState,
   ExportOptions,
+  FacesInfo,
   HarmonizeResult,
   Job,
   Lut,
@@ -116,6 +117,12 @@ export class ApiService {
   }
   job(id: string): Promise<Job> {
     return this.get(`/taches/${id}`);
+  }
+  faces(id: string): Promise<FacesInfo> {
+    return this.get(`/photos/${id}/visages`);
+  }
+  cull(photoIds: string[]): Promise<Job> {
+    return this.send('POST', '/tri', { photo_ids: photoIds });
   }
   chooseFolder(): Promise<{ path: string | null }> {
     return this.send('POST', '/fs/choisir-dossier');

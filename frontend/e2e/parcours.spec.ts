@@ -128,6 +128,23 @@ test('import, retouche, preset, synchro et export sans toucher aux originaux', a
   await expect(harmo.locator('table.results tbody tr')).toHaveCount(2, { timeout: 30_000 });
   await harmo.getByRole('button', { name: 'Fermer' }).click();
 
+  // 6 ter. Retouche (Phase 3) : panneau visage, puis un trait de pinceau d'effacement
+  await page.getByRole('button', { name: 'Retouche du visage' }).click();
+  await expect(page.getByText(/Aucun visage trouvé|visage\(s\) trouvé/)).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Effacement', exact: true }).click();
+  await page.getByRole('button', { name: 'Pinceau', exact: true }).click();
+  const layer = page.locator('svg.brush-layer');
+  await expect(layer).toBeVisible();
+  const lb = (await layer.boundingBox())!;
+  await page.mouse.move(lb.x + lb.width * 0.4, lb.y + lb.height * 0.5);
+  await page.mouse.down();
+  await page.mouse.move(lb.x + lb.width * 0.6, lb.y + lb.height * 0.5, { steps: 6 });
+  await page.mouse.up();
+  await expect(page.locator('.history li.on')).toHaveText('Effacement');
+  await expect(page.getByText('1 trait(s).', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Terminer', exact: true }).click();
+  await expect(layer).toHaveCount(0);
+
   // 7. Export de tout le lot, format Instagram 4:5 (dossier proposé : Exports/<collection>)
   await page.getByRole('button', { name: 'Exporter…' }).click();
   const exp = page.locator('.modal');
@@ -138,6 +155,15 @@ test('import, retouche, preset, synchro et export sans toucher aux originaux', a
   await exp.getByRole('button', { name: 'Exporter' }).click();
   await expect(page.locator('.toast')).toContainText('3 photo(s) exportée(s)', { timeout: 30_000 });
   expect(readdirSync(E2E_EXPORT).sort()).toEqual(['seance_01.jpg', 'seance_02.jpg', 'seance_03.jpg']);
+
+  // 7 bis. Tri automatique (Phase 4) : propose, ne change rien tant qu'on n'applique pas
+  await page.getByRole('button', { name: /Bibliothèque/ }).first().click();
+  await page.getByRole('button', { name: 'Trier…' }).click();
+  const tri = page.locator('.modal');
+  await tri.getByRole('button', { name: 'Lancer le tri' }).click();
+  await expect(tri.locator('.cull-list figure')).toHaveCount(3, { timeout: 30_000 });
+  await tri.getByRole('button', { name: 'Fermer' }).click();
+  await expect(page.locator('figure.cell.rejected')).toHaveCount(0);
 
   // 8. Les originaux n'ont pas bougé
   expect(hashes(E2E_PHOTOS)).toEqual(avant);

@@ -271,3 +271,17 @@ table.results tr.warn td { color: #e0a96c; }
 
 .panel { width: 316px; }
 .frame img { image-rendering: auto; }
+
+/* --- Phase 3 : pinceau d'effacement, couleurs de maquillage --- */
+.brush-layer { position: absolute; inset: 0; width: 100%; height: 100%; cursor: none; touch-action: none; }
+.brush-layer polyline { fill: none; stroke: rgba(255, 80, 80, 0.45); stroke-linecap: round; stroke-linejoin: round; }
+.brush-layer circle { fill: rgba(255, 255, 255, 0.08); stroke: #fff; stroke-width: 1; pointer-events: none; }
+.swatch-input { width: 22px; height: 22px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: none; flex: none; cursor: pointer; }
+.swatch-input::-webkit-color-swatch-wrapper { padding: 0; }
+.swatch-input::-webkit-color-swatch { border: none; border-radius: 50%; }
+.check.small { font-size: 12px; margin: -4px 0 8px; }
+.cull-list { max-height: 50vh; overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin: 10px 0; }
+.cull-list figure { margin: 0; font-size: 11px; }
+.cull-list img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px; display: block; }
+.cull-list figure.bad img { opacity: 0.45; outline: 2px solid #e5484d; }
+.cull-list figure.best img { outline: 2px solid var(--accent); }

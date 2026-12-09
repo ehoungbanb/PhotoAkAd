@@ -220,7 +220,7 @@ def test_migration_des_reglages_phase_1():
     v1 = {"version": 1, "base": {"exposure": -4, "contrast": 18, "temperature": 6, "tint": 2, "saturation": -12},
           "geometry": {"aspect": "4:5"}}
     s = EditSettings.model_validate(v1)
-    assert s.version == 2 and s.light.exposure == pytest.approx(-0.08) and s.light.contrast == 18
+    assert s.version == 3 and s.light.exposure == pytest.approx(-0.08) and s.light.contrast == 18
     assert s.wb == WhiteBalance(temperature=6, tint=2) and s.color.saturation == -12 and s.geometry.aspect == "4:5"
 
 

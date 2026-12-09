@@ -28,10 +28,10 @@ BUILTIN: list[dict] = [
         "name": "Blanc cassé chaud studio",
         "builtin": True,
         "description": (
-            "Fond blanc légèrement chaud (L* 96, b* +4), peau chaude et lumineuse, "
+            "Fond blanc cassé à peine chaud (L* 96, b* +2,6), peau chaude et lumineuse, "
             "rouges et verts saturés. Le fond est calé photo par photo."
         ),
-        "target": {"background_lab": [96.0, 0.6, 4.0], "keys": ["wb.temperature", "wb.tint", "light.whites"]},
+        "target": {"background_lab": [96.0, -0.3, 2.6], "keys": ["wb.temperature", "wb.tint", "light.whites"]},
         "modules": {
             "wb": {"temperature": 0.0, "tint": 0.0},
             "light": {
@@ -43,15 +43,16 @@ BUILTIN: list[dict] = [
                 "saturation": 0.0,
                 "hsl": {
                     "rouge": {"hue": 0.0, "sat": 20.0, "lum": -2.0},
-                    "orange": {"hue": -3.0, "sat": 4.0, "lum": 12.0},
+                    "orange": {"hue": -3.0, "sat": 8.0, "lum": 12.0},
                     "jaune": {"hue": 0.0, "sat": 6.0, "lum": 0.0},
                     "vert": {"hue": 0.0, "sat": 22.0, "lum": -4.0},
                 },
             },
             "grading": {
-                "shadows": {"hue": 30.0, "sat": 6.0, "lum": 0.0},
-                "midtones": {"hue": 35.0, "sat": 8.0, "lum": 0.0},
-                "highlights": {"hue": 45.0, "sat": 6.0, "lum": 0.0},
+                # pas de teinte rosée dans les gris du fond : la chaleur de la peau vient des oranges (TSL)
+                "shadows": {"hue": 45.0, "sat": 0.0, "lum": 0.0},
+                "midtones": {"hue": 45.0, "sat": 4.0, "lum": 0.0},
+                "highlights": {"hue": 60.0, "sat": 2.0, "lum": 0.0},
                 "global": {"hue": 0.0, "sat": 0.0, "lum": 0.0},
                 "blending": 50.0,
                 "balance": 0.0,
