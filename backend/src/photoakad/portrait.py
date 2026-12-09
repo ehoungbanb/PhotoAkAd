@@ -172,7 +172,8 @@ def _repair_blemishes_L(L: np.ndarray, mask: np.ndarray, hard: np.ndarray, fw: f
         local_mask = (labels[y0:y1, x0:x1] == i).astype(np.uint8)
         # Inpainting scalaire : seules les valeurs L* sont reconstruites depuis l'anneau voisin.
         local = repaired[y0:y1, x0:x1].astype(np.float32)
-        healed = cv2.inpaint(local, local_mask, radius, cv2.INPAINT_TELEA)
+        local_u8 = np.clip(local * 2.55, 0, 255).astype(np.uint8)
+        healed = cv2.inpaint(local_u8, local_mask, radius, cv2.INPAINT_TELEA).astype(np.float32) / 2.55
         alpha = np.clip(mask[y0:y1, x0:x1], 0, 1)
         alpha *= (hard[y0:y1, x0:x1] > 0.2)
         repaired[y0:y1, x0:x1] = local * (1 - alpha) + healed * alpha
