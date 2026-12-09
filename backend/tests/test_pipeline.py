@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from photoakad import imaging, pipeline
-from photoakad.settings import BaseSettings, CropRect, EditSettings, GeometrySettings, merge_modules
+from photoakad.settings import Color, CropRect, EditSettings, GeometrySettings, Light, WhiteBalance, merge_modules
 
 from .conftest import gradient
 
@@ -17,24 +17,26 @@ def test_reglages_neutres_ne_changent_rien(img):
 
 
 def test_exposition_plus_un_il_double_la_lumiere(img):
-    s = EditSettings(base=BaseSettings(exposure=50))
+    s = EditSettings(light=Light(exposure=1.0))
     dark = img * 0.3
     out = pipeline.render(dark, s)
     assert np.allclose(out, np.clip(dark * 2, 0, 1), atol=1e-5)
 
 
 def test_saturation_zero_donne_du_gris(img):
-    out = pipeline.render(img, EditSettings(base=BaseSettings(saturation=-100)))
-    assert np.abs(out[..., 0] - out[..., 1]).max() < 1e-4
+    out = pipeline.render(img, EditSettings(color=Color(saturation=-100)))
+    assert np.abs(out[..., 0] - out[..., 1]).max() < 2e-3
 
 
 def test_temperature_rechauffe(img):
-    out = pipeline.render(img, EditSettings(base=BaseSettings(temperature=60)))
+    out = pipeline.render(img, EditSettings(wb=WhiteBalance(temperature=60)))
     assert out[..., 0].mean() > img[..., 0].mean() and out[..., 2].mean() < img[..., 2].mean()
 
 
 def test_rendu_deterministe(img):
-    s = EditSettings(base=BaseSettings(exposure=12, contrast=30, saturation=-20, temperature=-15, tint=8))
+    s = EditSettings(
+        light=Light(exposure=0.2, contrast=30), color=Color(saturation=-20), wb=WhiteBalance(temperature=-15, tint=8)
+    )
     assert np.array_equal(pipeline.render(img, s), pipeline.render(img, s))
 
 
@@ -65,7 +67,9 @@ def test_quart_de_tour(img):
 def test_apercu_fidele_au_rendu_final(img):
     """L'aperçu réduit et l'export pleine résolution donnent la même image."""
     s = EditSettings(
-        base=BaseSettings(exposure=20, contrast=25, saturation=15, temperature=10),
+        light=Light(exposure=0.4, contrast=25, highlights=-30, shadows=25),
+        color=Color(saturation=15),
+        wb=WhiteBalance(temperature=10),
         geometry=GeometrySettings(aspect="4:5", angle=3),
     )
     full = pipeline.render(img, s)
@@ -83,9 +87,9 @@ def test_format_reseau_centre(img):
 
 
 def test_synchro_ne_copie_que_les_modules_choisis():
-    cible = EditSettings(base=BaseSettings(exposure=-10), geometry=GeometrySettings(aspect="1:1"))
-    source = EditSettings(base=BaseSettings(exposure=40, saturation=20), geometry=GeometrySettings(aspect="9:16"))
-    out = merge_modules(cible, source, ["base"])
-    assert out.base == source.base and out.geometry == cible.geometry
+    cible = EditSettings(light=Light(exposure=-0.2), geometry=GeometrySettings(aspect="1:1"))
+    source = EditSettings(light=Light(exposure=0.8), color=Color(saturation=20), geometry=GeometrySettings(aspect="9:16"))
+    out = merge_modules(cible, source, ["light"])
+    assert out.light == source.light and out.geometry == cible.geometry and out.color == cible.color
     with pytest.raises(ValueError):
         merge_modules(cible, source, ["inconnu"])

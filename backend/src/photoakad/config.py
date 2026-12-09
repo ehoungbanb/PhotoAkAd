@@ -39,8 +39,16 @@ class Paths:
     def proxies(self) -> Path:
         return self.home / "cache" / "apercus"
 
+    @property
+    def luts(self) -> Path:
+        return self.home / "luts"
+
+    @property
+    def exports(self) -> Path:
+        return self.home / "Exports"
+
     def ensure(self) -> "Paths":
-        for p in (self.home, self.edits, self.presets, self.thumbs, self.proxies):
+        for p in (self.home, self.edits, self.presets, self.thumbs, self.proxies, self.luts):
             p.mkdir(parents=True, exist_ok=True)
         return self
 

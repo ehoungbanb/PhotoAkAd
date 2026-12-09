@@ -5,16 +5,21 @@ import {
   EditSettings,
   EditState,
   ExportOptions,
+  HarmonizeResult,
   Job,
+  Lut,
+  MODULE_LABELS,
   ModuleKey,
   Photo,
   Preset,
+  SourceInfo,
   cloneSettings,
+  isDefaultModule,
 } from './models';
 import { SelectionState, clickSelect } from './selection';
 
 export type View = 'bibliotheque' | 'retouche';
-export type Dialog = 'import' | 'export' | 'sync' | 'preset' | null;
+export type Dialog = 'import' | 'export' | 'sync' | 'preset' | 'harmonize' | null;
 export type Filter = 'toutes' | 'retenues' | 'non-rejetees' | 'retouchees';
 
 /** État global de l'application (signaux Angular). */
@@ -38,6 +43,16 @@ export class Store {
   readonly edit = signal<EditState | null>(null);
   /** Réglages en cours de modification (pas encore enregistrés). */
   readonly draft = signal<EditSettings | null>(null);
+  /** Ce qu'on sait de l'original ouvert (HDR, RAW…). */
+  readonly source = signal<SourceInfo | null>(null);
+  /** Un curseur est en cours de glissement : aperçu allégé. */
+  readonly interacting = signal(false);
+  /** Affichage HDR (carte de gain) quand la photo et le serveur le permettent. */
+  readonly hdrView = signal(true);
+  /** Pipette de balance des blancs active. */
+  readonly pipette = signal(false);
+  readonly luts = signal<Lut[]>([]);
+  readonly harmonizeResult = signal<HarmonizeResult | null>(null);
 
   readonly collection = computed(() => this.collections().find((c) => c.id === this.collectionId()) ?? null);
   readonly visiblePhotos = computed(() => {
@@ -56,7 +71,7 @@ export class Store {
   readonly readyIds = computed(() => this.visiblePhotos().filter((p) => p.status === 'prete').map((p) => p.id));
 
   async init(): Promise<void> {
-    await Promise.all([this.refreshCollections(), this.refreshPresets()]);
+    await Promise.all([this.refreshCollections(), this.refreshPresets(), this.refreshLuts()]);
     const first = this.collections()[0];
     if (first) await this.openCollection(first.id);
   }
@@ -146,8 +161,10 @@ export class Store {
     this.currentId.set(id);
     if (!this.selection().selected.has(id)) this.selection.set({ selected: new Set([id]), anchor: id });
     this.view.set('retouche');
-    const data = await this.api.photo(id);
+    this.pipette.set(false);
+    const [data, source] = await Promise.all([this.api.photo(id), this.api.source(id).catch(() => null)]);
     if (this.currentId() !== id) return;
+    this.source.set(source);
     this.setEdit(data);
   }
 
@@ -169,12 +186,7 @@ export class Store {
   }
 
   private isEdited(s: EditSettings): boolean {
-    const b = s.base;
-    const g = s.geometry;
-    return (
-      Object.values(b).some((v) => v !== 0) ||
-      g.angle !== 0 || g.quarter_turns !== 0 || g.flip_h || g.aspect !== 'original' || g.crop !== null
-    );
+    return (Object.keys(MODULE_LABELS) as ModuleKey[]).some((m) => !isDefaultModule(s, m));
   }
 
   private patchLocal(id: string, patch: Partial<Photo>): void {
@@ -205,6 +217,57 @@ export class Store {
     if (this.currentId() === id) this.setEdit(state);
   }
 
+  // --- balance des blancs & cohérence du lot -----------------------------------
+  async autoWb(): Promise<void> {
+    const id = this.currentId();
+    if (!id) return;
+    const wb = await this.api.autoWb(id);
+    this.updateDraft((s) => (s.wb = wb));
+    await this.commit('Balance des blancs auto');
+  }
+
+  /** Pipette : (x, y) normalisés dans l'image affichée. */
+  async pickWb(x: number, y: number, crop: boolean): Promise<void> {
+    const id = this.currentId();
+    const d = this.draft();
+    if (!id || !d) return;
+    const wb = await this.api.pipette(id, d, x, y, crop);
+    this.updateDraft((s) => (s.wb = wb));
+    this.pipette.set(false);
+    await this.commit('Pipette (balance des blancs)');
+  }
+
+  async harmonize(photoIds: string[]): Promise<HarmonizeResult | null> {
+    const ref = this.currentId();
+    if (!ref) return null;
+    await this.commit('Réglage');
+    const res = await this.api.harmonize(ref, photoIds);
+    this.harmonizeResult.set(res);
+    await this.afterBulk(res.updated);
+    const doubtful = res.results.filter((r) => !r.fiable).length;
+    this.notify(
+      `Lot harmonisé : ${res.results.length} photo(s)` + (doubtful ? ` · ${doubtful} à vérifier (fond peu visible)` : ''),
+    );
+    return res;
+  }
+
+  async refreshLuts(): Promise<void> {
+    this.luts.set(await this.api.luts().catch(() => []));
+  }
+
+  async importLut(): Promise<void> {
+    const res = await this.api.chooseLut();
+    if (!res.path) return;
+    try {
+      const lut = await this.api.addLut(res.path);
+      await this.refreshLuts();
+      this.updateDraft((s) => (s.look = { lut_id: lut.id, lut_name: lut.name, amount: 100 }));
+      await this.commit(`Look « ${lut.name} »`);
+    } catch (e: unknown) {
+      this.notify((e as { error?: { detail?: string } }).error?.detail ?? 'LUT illisible');
+    }
+  }
+
   // --- notes & drapeaux -------------------------------------------------------
   async rate(ids: string[], patch: { rating?: number; flag?: -1 | 0 | 1 }): Promise<void> {
     await Promise.all(ids.map((id) => this.api.patchPhoto(id, patch)));
@@ -231,9 +294,13 @@ export class Store {
   }
 
   async applyPreset(presetId: string, photoIds: string[]): Promise<void> {
+    await this.commit('Réglage');
     const res = await this.api.apply({ preset_id: presetId, photo_ids: photoIds });
     await this.afterBulk(res.updated);
-    this.notify(`Preset appliqué à ${res.updated.length} photo(s)`);
+    const doubtful = (res.fond ?? []).filter((f) => !f.fiable).length;
+    this.notify(
+      `Preset appliqué à ${res.updated.length} photo(s)` + (doubtful ? ` · fond peu visible sur ${doubtful}, à vérifier` : ''),
+    );
   }
 
   async sync(modules: ModuleKey[], photoIds: string[]): Promise<void> {

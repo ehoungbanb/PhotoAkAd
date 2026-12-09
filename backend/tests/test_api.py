@@ -11,7 +11,11 @@ from photoakad.settings import EditSettings
 
 from .conftest import tree_hashes, wait_job
 
-REGLAGE = {"base": {"exposure": 25, "contrast": 20, "saturation": 10, "temperature": 15, "tint": 0}}
+REGLAGE = {
+    "light": {"exposure": 0.5, "contrast": 20},
+    "color": {"saturation": 10},
+    "wb": {"temperature": 15, "tint": 0},
+}
 
 
 def settings(**over) -> dict:
@@ -49,13 +53,13 @@ def test_vignettes_et_apercus(client, imported):
 def test_reglages_historique_annuler_retablir(client, imported):
     _, photos = imported
     pid = photos["portrait.jpg"]["id"]
-    a = client.put(f"/api/photos/{pid}/reglages", json={"settings": settings(base={"exposure": 10}), "label": "Exposition"}).json()
-    b = client.put(f"/api/photos/{pid}/reglages", json={"settings": settings(base={"exposure": 30}), "label": "Exposition"}).json()
+    a = client.put(f"/api/photos/{pid}/reglages", json={"settings": settings(light={"exposure": 0.1}), "label": "Exposition"}).json()
+    b = client.put(f"/api/photos/{pid}/reglages", json={"settings": settings(light={"exposure": 0.3}), "label": "Exposition"}).json()
     assert [h["label"] for h in b["history"]] == ["Original", "Exposition", "Exposition"]
     undo = client.post(f"/api/photos/{pid}/historique", json={"step": -1}).json()
-    assert undo["settings"]["base"]["exposure"] == 10 and undo["cursor"] == 1
+    assert undo["settings"]["light"]["exposure"] == 0.1 and undo["cursor"] == 1
     redo = client.post(f"/api/photos/{pid}/historique", json={"step": 1}).json()
-    assert redo["settings"]["base"]["exposure"] == 30
+    assert redo["settings"]["light"]["exposure"] == 0.3
     orig = client.post(f"/api/photos/{pid}/historique", json={"to": 0}).json()
     assert orig["settings"] == EditSettings().model_dump()
     assert a["revision"] < b["revision"]
@@ -72,25 +76,26 @@ def test_fichier_de_reglages_rejouable(client, imported, originals):
     assert abs(out.shape[1] / out.shape[0] - 0.8) < 0.01
     # le fichier est bien du JSON lisible sur disque
     lib = client.app_state.catalog.paths.edits / f"{pid}.json"
-    assert json.loads(lib.read_text("utf-8"))["settings"]["base"]["exposure"] == 25
+    assert json.loads(lib.read_text("utf-8"))["settings"]["light"]["exposure"] == 0.5
 
 
 def test_preset_puis_application_module_par_module(client, imported):
     _, photos = imported
     ref = photos["portrait.jpg"]["id"]
     client.put(f"/api/photos/{ref}/reglages", json={"settings": settings(**REGLAGE, geometry={"aspect": "1:1"})})
-    preset = client.post("/api/presets", json={"name": "Studio chaud", "photo_id": ref, "modules": ["base"]}).json()
-    assert list(preset["modules"]) == ["base"]
-    assert [p["name"] for p in client.get("/api/presets").json()] == ["Studio chaud"]
+    preset = client.post("/api/presets", json={"name": "Studio chaud", "photo_id": ref, "modules": ["light", "color", "wb"]}).json()
+    assert sorted(preset["modules"]) == ["color", "light", "wb"]
+    assert [p["name"] for p in client.get("/api/presets").json()] == ["Blanc cassé chaud studio", "Studio chaud"]
 
     others = [photos[n]["id"] for n in ("iphone.heic", "studio.png")]
     client.put(f"/api/photos/{others[0]}/reglages", json={"settings": settings(geometry={"aspect": "9:16"})})
     res = client.post("/api/appliquer", json={"preset_id": preset["id"], "photo_ids": others}).json()
-    assert res["modules"] == ["base"]
+    assert sorted(res["modules"]) == ["color", "light", "wb"]
     s0 = client.get(f"/api/photos/{others[0]}").json()["settings"]
-    assert s0["base"]["exposure"] == 25 and s0["geometry"]["aspect"] == "9:16"  # géométrie conservée
+    assert s0["light"]["exposure"] == 0.5 and s0["geometry"]["aspect"] == "9:16"  # géométrie conservée
     client.delete(f"/api/presets/{preset['id']}")
-    assert client.get("/api/presets").json() == []
+    assert [p["id"] for p in client.get("/api/presets").json()] == ["blanc-casse-chaud-studio"]
+    assert client.delete("/api/presets/blanc-casse-chaud-studio").status_code == 400  # fourni, non supprimable
 
 
 def test_synchro_depuis_une_photo_de_reference(client, imported):
@@ -102,7 +107,7 @@ def test_synchro_depuis_une_photo_de_reference(client, imported):
     assert ref not in res["updated"] and len(res["updated"]) == 3
     for pid in res["updated"]:
         d = client.get(f"/api/photos/{pid}").json()
-        assert d["settings"]["geometry"]["aspect"] == "4:5" and d["settings"]["base"]["exposure"] == 0
+        assert d["settings"]["geometry"]["aspect"] == "4:5" and d["settings"]["light"]["exposure"] == 0
         assert d["history"][-1]["label"].startswith("Synchronisé depuis portrait.jpg")
 
 

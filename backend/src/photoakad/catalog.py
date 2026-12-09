@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Paths
-from .settings import EditSettings
+from .settings import SCHEMA_VERSION, EditSettings
 
 HISTORY_LIMIT = 200
 
@@ -142,7 +142,12 @@ class Catalog:
     def read_edit_doc(self, pid: str) -> dict:
         f = self._edit_file(pid)
         if f.exists():
-            return json.loads(f.read_text("utf-8"))
+            doc = json.loads(f.read_text("utf-8"))
+            if doc["settings"].get("version", 1) < SCHEMA_VERSION:  # réglages d'une ancienne version
+                doc["settings"] = EditSettings.model_validate(doc["settings"]).model_dump()
+                for h in doc["history"]:
+                    h["settings"] = EditSettings.model_validate(h["settings"]).model_dump()
+            return doc
         photo = self.photo(pid) or {}
         initial = EditSettings().model_dump()
         return {

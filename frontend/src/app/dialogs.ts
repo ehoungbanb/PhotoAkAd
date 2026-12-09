@@ -1,10 +1,12 @@
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, computed, inject, input, linkedSignal, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from './api.service';
-import { ExportOptions, MODULE_LABELS, ModuleKey } from './models';
+import { ExportOptions, HarmonizeResult, MODULE_LABELS, ModuleKey } from './models';
 import { Store } from './store';
 
 const MODULE_KEYS = Object.keys(MODULE_LABELS) as ModuleKey[];
+/** Par défaut : toute la couleur, sans le cadrage (propre à chaque photo). */
+const COLOR_MODULES = MODULE_KEYS.filter((m) => m !== 'geometry');
 
 @Component({
   selector: 'app-folder-field',
@@ -18,7 +20,8 @@ const MODULE_KEYS = Object.keys(MODULE_LABELS) as ModuleKey[];
 })
 export class FolderField {
   private api = inject(ApiService);
-  readonly value = signal('');
+  readonly initial = input('');
+  readonly value = linkedSignal(() => this.initial());
   placeholder = '/Users/…/Photos/Séance';
 
   async choose(): Promise<void> {
@@ -82,7 +85,7 @@ export class ImportDialog {
 export class ModulesPicker {
   readonly keys = MODULE_KEYS;
   readonly labels = MODULE_LABELS;
-  readonly picked = signal(new Set<ModuleKey>(['base']));
+  readonly picked = signal(new Set<ModuleKey>(COLOR_MODULES));
 
   toggle(m: ModuleKey): void {
     const next = new Set(this.picked());
@@ -185,7 +188,7 @@ export class PresetDialog {
         <h2>Exporter</h2>
         <p class="hint">Les photos sont écrites dans un nouveau dossier ; un fichier existant n'est jamais remplacé.</p>
         <label class="field">Dossier de sortie</label>
-        <app-folder-field #dest />
+        <app-folder-field #dest [initial]="store.collection()?.export_dir ?? ''" />
         <div class="grid2">
           <label class="field">Photos
             <select [(ngModel)]="scope" name="scope">
@@ -196,14 +199,24 @@ export class PresetDialog {
           <label class="field">Format de fichier
             <select [(ngModel)]="opts.format" name="format">
               <option value="jpeg">JPEG</option>
+              <option value="heic">HEIC</option>
               <option value="png">PNG</option>
             </select>
           </label>
-          @if (opts.format === 'jpeg') {
-            <label class="field">Qualité JPEG : {{ opts.quality }}
+          <label class="field">Espace couleur
+            <select [(ngModel)]="opts.space" name="space">
+              <option value="p3">Display P3 (iPhone, Instagram, Mac)</option>
+              <option value="srgb">sRGB (web, impression grand public)</option>
+            </select>
+          </label>
+          @if (opts.format !== 'png') {
+            <label class="field">Qualité : {{ opts.quality }}
               <input type="range" min="60" max="100" [(ngModel)]="opts.quality" name="quality" />
             </label>
             <label class="check"><input type="checkbox" [(ngModel)]="opts.keep_exif" name="exif" /> Garder les données EXIF</label>
+            <label class="check" title="Les photos HDR d'iPhone gardent leur éclat sur les écrans compatibles (SDR ailleurs)">
+              <input type="checkbox" [(ngModel)]="opts.hdr" name="hdr" /> HDR (carte de gain) pour les photos HDR
+            </label>
           } @else {
             <label class="field">Profondeur PNG
               <select [(ngModel)]="opts.png_bits" name="bits">
@@ -244,6 +257,8 @@ export class ExportDialog {
   opts: ExportOptions = {
     dest: '',
     format: 'jpeg',
+    space: 'p3',
+    hdr: true,
     quality: 92,
     png_bits: 8,
     long_edge: null,
@@ -259,6 +274,77 @@ export class ExportDialog {
       this.close();
     } catch (e: unknown) {
       this.error.set((e as { error?: { detail?: string } }).error?.detail ?? 'Export impossible');
+    }
+  }
+
+  close(): void {
+    this.store.dialog.set(null);
+  }
+}
+
+@Component({
+  selector: 'app-harmonize-dialog',
+  template: `
+    <div class="modal-backdrop" (click)="close()">
+      <div class="modal wide" (click)="$event.stopPropagation()">
+        <h2>Harmoniser le lot</h2>
+        <p class="hint">
+          Donne au fond de chaque photo la même couleur et la même luminosité que sur
+          <strong>{{ store.current()?.filename }}</strong>. Seuls la température, la teinte et l'exposition sont ajustées ;
+          tout reste modifiable au curseur.
+        </p>
+        @if (!result()) {
+          <fieldset>
+            <legend>Photos</legend>
+            <label class="check">
+              <input type="radio" name="hscope" [checked]="scope() === 'selection'" (change)="scope.set('selection')" [disabled]="!selectionCount()" />
+              Sélection du bandeau ({{ selectionCount() }})
+            </label>
+            <label class="check">
+              <input type="radio" name="hscope" [checked]="scope() === 'tout'" (change)="scope.set('tout')" />
+              Tout le lot ({{ allCount() }})
+            </label>
+          </fieldset>
+          <div class="actions">
+            <button (click)="close()">Annuler</button>
+            <button class="primary" [disabled]="busy()" (click)="go()">{{ busy() ? 'Calcul…' : 'Harmoniser' }}</button>
+          </div>
+        } @else {
+          <table class="results">
+            <thead><tr><th>Photo</th><th>Écart de fond (ΔE)</th><th></th></tr></thead>
+            <tbody>
+              @for (r of result()!.results; track r.id) {
+                <tr [class.warn]="!r.fiable || r.ecart > 2">
+                  <td>{{ r.filename }}</td>
+                  <td>{{ r.ecart.toFixed(1).replace('.', ',') }}</td>
+                  <td>{{ !r.fiable ? 'fond peu visible, à vérifier' : r.ecart > 2 ? 'écart visible' : 'identique à l\'œil' }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+          <p class="hint">ΔE &lt; 1 : différence invisible ; 1 à 2 : à peine perceptible.</p>
+          <div class="actions"><button class="primary" (click)="close()">Fermer</button></div>
+        }
+      </div>
+    </div>
+  `,
+})
+export class HarmonizeDialog {
+  readonly store = inject(Store);
+  private targets = computed(() => this.store.selectedIds().filter((id) => id !== this.store.currentId()));
+  readonly selectionCount = computed(() => this.targets().length);
+  readonly allCount = computed(() => this.store.readyIds().filter((id) => id !== this.store.currentId()).length);
+  readonly scope = signal<'selection' | 'tout'>(this.targets().length ? 'selection' : 'tout');
+  readonly busy = signal(false);
+  readonly result = signal<HarmonizeResult | null>(null);
+
+  async go(): Promise<void> {
+    const ids = this.scope() === 'tout' ? this.store.readyIds() : this.targets();
+    this.busy.set(true);
+    try {
+      this.result.set(await this.store.harmonize(ids));
+    } finally {
+      this.busy.set(false);
     }
   }
 

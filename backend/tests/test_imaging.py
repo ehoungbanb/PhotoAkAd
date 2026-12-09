@@ -4,13 +4,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from photoakad import colormath as cm
 from photoakad import imaging
 
 from .conftest import DEMO_RAW
 
 
 def test_jpeg_orientation_exif_et_infos(originals):
-    img = imaging.load_image(originals / "portrait.jpg")
+    img = cm.mat(imaging.load_image(originals / "portrait.jpg"), cm.P3_TO_SRGB)  # repères définis en sRGB
     assert img.shape == (600, 400, 3)  # tourné d'après l'EXIF
     assert img.dtype == np.float32
     # le repère rouge (haut-gauche du fichier) se retrouve en haut à droite

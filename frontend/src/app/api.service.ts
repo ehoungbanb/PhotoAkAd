@@ -6,11 +6,24 @@ import {
   EditSettings,
   EditState,
   ExportOptions,
+  HarmonizeResult,
   Job,
+  Lut,
   ModuleKey,
   Photo,
   Preset,
+  SourceInfo,
+  WhiteBalance,
 } from './models';
+
+export interface PreviewOptions {
+  size: number;
+  crop?: boolean;
+  before?: boolean;
+  /** Avec `before` : la photo d'origine entière, sans recadrage. */
+  whole?: boolean;
+  hdr?: boolean;
+}
 
 const API = '/api';
 
@@ -50,12 +63,36 @@ export class ApiService {
     return this.send('POST', `/photos/${id}/historique`, move);
   }
   /** Aperçu de réglages non enregistrés (JPEG). */
-  livePreview(id: string, settings: EditSettings, size: number, crop = true, before = false): Observable<Blob> {
+  livePreview(id: string, settings: EditSettings, o: PreviewOptions): Observable<Blob> {
     return this.http.post(
       `${API}/photos/${id}/apercu`,
-      { settings, size, crop, avant: before },
+      { settings, size: o.size, crop: o.crop ?? true, avant: !!o.before, entier: !!o.whole, hdr: !!o.hdr },
       { responseType: 'blob' },
     );
+  }
+  source(id: string): Promise<SourceInfo> {
+    return this.get(`/photos/${id}/source`);
+  }
+  autoWb(id: string): Promise<WhiteBalance> {
+    return this.send('POST', `/photos/${id}/balance-auto`);
+  }
+  pipette(id: string, settings: EditSettings, x: number, y: number, crop: boolean): Promise<WhiteBalance> {
+    return this.send('POST', `/photos/${id}/pipette`, { settings, x, y, crop });
+  }
+  harmonize(referenceId: string, photoIds: string[]): Promise<HarmonizeResult> {
+    return this.send('POST', '/harmoniser', { reference_id: referenceId, photo_ids: photoIds });
+  }
+  luts(): Promise<Lut[]> {
+    return this.get('/luts');
+  }
+  addLut(path: string): Promise<Lut> {
+    return this.send('POST', '/luts', { path });
+  }
+  deleteLut(id: string): Promise<unknown> {
+    return this.send('DELETE', `/luts/${id}`);
+  }
+  chooseLut(): Promise<{ path: string | null }> {
+    return this.send('POST', '/fs/choisir-lut');
   }
   presets(): Promise<Preset[]> {
     return this.get('/presets');
@@ -71,7 +108,7 @@ export class ApiService {
     modules?: ModuleKey[] | null;
     source_id?: string;
     preset_id?: string;
-  }): Promise<{ updated: string[]; modules: ModuleKey[] }> {
+  }): Promise<{ updated: string[]; modules: ModuleKey[]; fond?: { id: string; ecart: number; fiable: boolean }[] }> {
     return this.send('POST', '/appliquer', body);
   }
   export(photoIds: string[], options: ExportOptions): Promise<Job> {

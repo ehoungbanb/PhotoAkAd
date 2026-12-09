@@ -1,12 +1,12 @@
 import { Component, HostListener, OnInit, inject } from '@angular/core';
-import { ExportDialog, ImportDialog, PresetDialog, SyncDialog } from './dialogs';
+import { ExportDialog, HarmonizeDialog, ImportDialog, PresetDialog, SyncDialog } from './dialogs';
 import { Editor } from './editor/editor';
 import { Library } from './library/library';
 import { Store } from './store';
 
 @Component({
   selector: 'app-root',
-  imports: [Library, Editor, ImportDialog, ExportDialog, SyncDialog, PresetDialog],
+  imports: [Library, Editor, ImportDialog, ExportDialog, SyncDialog, PresetDialog, HarmonizeDialog],
   template: `
     <header class="topbar">
       <span class="logo">Photo<b>AKAD</b></span>
@@ -63,6 +63,7 @@ import { Store } from './store';
       @case ('export') { <app-export-dialog /> }
       @case ('sync') { <app-sync-dialog /> }
       @case ('preset') { <app-preset-dialog /> }
+      @case ('harmonize') { <app-harmonize-dialog /> }
     }
   `,
 })
@@ -101,7 +102,7 @@ export class App implements OnInit {
       this.store.rate(ids, { flag: 0 });
     } else if (ev.key === 'Enter' && this.store.view() === 'bibliotheque' && ids.length) {
       this.store.openEditor(ids[0]);
-    } else if (ev.key === 'Escape' && this.store.view() === 'retouche') {
+    } else if (ev.key === 'Escape' && this.store.view() === 'retouche' && !this.store.pipette()) {
       this.store.view.set('bibliotheque');
     }
   }

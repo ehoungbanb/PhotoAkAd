@@ -26,30 +26,36 @@ interface RenderKey {
   size: number;
   crop: boolean;
   before: boolean;
+  whole: boolean;
+  hdr: boolean;
 }
 
 /** Zone d'affichage : aperçu fidèle, comparaison avant/après, outil de recadrage. */
 @Component({
   selector: 'app-viewer',
   template: `
-    <div class="stage" #stage [class.zoomed]="zoom() === '100'" [class.busy]="busy()">
+    <div class="stage" #stage [class.zoomed]="zoom() === '100'" [class.busy]="busy()" [class.picking]="store.pipette()">
       @if (mode() === 'cote' && !cropMode()) {
         <div class="pair">
-          @for (side of sides; track side) {
-            <div class="frame" [style.width.px]="display().w" [style.height.px]="display().h">
-              @if (side === 'avant' ? beforeUrl() : afterUrl(); as src) {
-                <img [src]="src" [alt]="side" draggable="false" (load)="side === 'apres' && onLoad($event)" />
-              }
-              <span class="tag" [class.right]="side === 'apres'">{{ side === 'avant' ? 'Avant' : 'Après' }}</span>
-            </div>
-          }
+          <div class="frame" [style.width.px]="beforeDisplay().w" [style.height.px]="beforeDisplay().h">
+            @if (beforeUrl(); as src) {
+              <img [src]="src" alt="Avant" draggable="false" (load)="onBeforeLoad($event)" />
+            }
+            <span class="tag">Avant · original entier</span>
+          </div>
+          <div class="frame" [style.width.px]="display().w" [style.height.px]="display().h" (pointerdown)="pick($event)">
+            @if (afterUrl(); as src) {
+              <img class="after" [src]="src" alt="Après" draggable="false" (load)="onLoad($event)" />
+            }
+            <span class="tag right">Après</span>
+          </div>
         </div>
       } @else {
         <div
           class="frame"
           [style.width.px]="display().w"
           [style.height.px]="display().h"
-          (pointerdown)="splitStart($event)"
+          (pointerdown)="store.pipette() ? pick($event) : splitStart($event)"
           (pointermove)="splitMove($event)"
           (pointerup)="splitting = false"
         >
@@ -104,7 +110,7 @@ interface RenderKey {
 })
 export class Viewer {
   private api = inject(ApiService);
-  private store = inject(Store);
+  readonly store = inject(Store);
   private destroyRef = inject(DestroyRef);
 
   readonly mode = input<CompareMode>('apres');
@@ -113,12 +119,12 @@ export class Viewer {
   /** Affiche l'original tant que la touche « \\ » est enfoncée. */
   readonly peek = input(false);
 
-  readonly sides = ['avant', 'apres'] as const;
   readonly handles: Handle[] = ['nw', 'ne', 'sw', 'se'];
 
   private stage = viewChild.required<ElementRef<HTMLElement>>('stage');
   private avail = signal({ w: 800, h: 600 });
   readonly natural = signal<{ w: number; h: number } | null>(null);
+  readonly beforeNatural = signal<{ w: number; h: number } | null>(null);
   readonly afterUrl = signal<string | null>(null);
   readonly beforeUrl = signal<string | null>(null);
   readonly busy = signal(false);
@@ -127,23 +133,29 @@ export class Viewer {
 
   private dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 
-  /** Taille demandée au moteur : adaptée à l'écran, 0 = pleine résolution. */
+  /** Taille demandée au moteur : adaptée à l'écran, 0 = pleine résolution.
+   *  Pendant un glissement de curseur, aperçu deux fois plus petit (fluide), puis net au relâcher. */
   private size = computed(() => {
-    if (this.zoom() === '100') return 0;
+    if (this.zoom() === '100') return this.store.interacting() ? 1024 : 0;
     const a = this.avail();
     const px = Math.max(a.w, a.h) * this.dpr;
-    return Math.min(2048, Math.max(512, Math.ceil(px / 256) * 256));
+    const full = Math.min(2048, Math.max(512, Math.ceil(px / 256) * 256));
+    return this.store.interacting() ? Math.max(512, Math.round(full / 2 / 128) * 128) : full;
   });
 
-  readonly display = computed(() => {
-    const n = this.natural();
+  private fit(n: { w: number; h: number } | null): { w: number; h: number } {
     const a = this.avail();
     if (!n) return { w: a.w, h: a.h };
     if (this.zoom() === '100') return { w: n.w / this.dpr, h: n.h / this.dpr };
     const boxW = this.mode() === 'cote' && !this.cropMode() ? (a.w - 16) / 2 : a.w;
     const s = Math.min(boxW / n.w, a.h / n.h);
     return { w: Math.floor(n.w * s), h: Math.floor(n.h * s) };
-  });
+  }
+
+  /** Taille affichée stable : un aperçu allégé (glissement) ne fait pas « sauter » le cadre. */
+  readonly display = computed(() => this.fit(this.natural()));
+  readonly beforeDisplay = computed(() => this.fit(this.beforeNatural() ?? this.natural()));
+  private hdr = computed(() => this.store.hdrView() && !!this.store.source()?.hdr);
 
   readonly cropRect = computed<CropRect | null>(() => {
     const d = this.store.draft();
@@ -159,14 +171,17 @@ export class Viewer {
     const crop = !this.cropMode();
     // en mode recadrage, l'image est rendue sans cadre : le cadre ne doit pas relancer le rendu
     const settings = crop ? d : { ...d, geometry: { ...d.geometry, crop: null, aspect: 'libre' as const } };
-    return { id, settings, size: this.size(), crop, before: false };
+    return { id, settings, size: this.size(), crop, before: false, whole: false, hdr: this.hdr() };
   });
 
-  /** L'« Avant » ne dépend que de la photo, du cadrage et de la taille. */
+  /** L'« Avant » ne dépend que de la photo, du cadrage et de la taille.
+   *  Côte à côte : la photo d'origine entière ; rideau : le même cadre que l'« Après ». */
   private beforeKey = computed<RenderKey | null>(() => {
     const k = this.afterKey();
     if (!k) return null;
-    return { ...k, settings: { ...DEFAULT_SETTINGS, geometry: k.settings.geometry }, before: true };
+    const whole = this.mode() === 'cote' && !this.cropMode();
+    const settings = whole ? DEFAULT_SETTINGS : { ...DEFAULT_SETTINGS, geometry: k.settings.geometry };
+    return { ...k, settings, before: true, whole, crop: whole ? true : k.crop };
   });
 
   constructor() {
@@ -190,14 +205,15 @@ export class Viewer {
           if (x && x.k.id !== lastId) {
             lastId = x.k.id;
             if (track) this.natural.set(null);
+            else this.beforeNatural.set(null);
           }
         }),
-        debounce((x) => timer(x?.k.size === 0 ? 250 : 30)),
+        debounce((x) => timer(x?.k.size === 0 ? 250 : 20)),
         switchMap((x) => {
           if (!x) return EMPTY;
           if (track) this.busy.set(true);
-          const { id, settings, size, crop, before } = x.k;
-          return this.api.livePreview(id, settings, size, crop, before).pipe(catchError(() => EMPTY));
+          const { id, settings, size, crop, before, whole, hdr } = x.k;
+          return this.api.livePreview(id, settings, { size, crop, before, whole, hdr }).pipe(catchError(() => EMPTY));
         }),
         takeUntilDestroyed(this.destroyRef),
       )
@@ -212,9 +228,26 @@ export class Viewer {
   onLoad(ev: Event): void {
     const img = ev.target as HTMLImageElement;
     const n = this.natural();
-    if (!n || n.w !== img.naturalWidth || n.h !== img.naturalHeight) {
+    // un aperçu allégé a le même rapport : on ne garde que la plus grande taille connue
+    const same = n && Math.abs(n.w / n.h - img.naturalWidth / img.naturalHeight) < 0.01;
+    if (!n || !same || img.naturalWidth > n.w) {
       this.natural.set({ w: img.naturalWidth, h: img.naturalHeight });
     }
+  }
+
+  onBeforeLoad(ev: Event): void {
+    const img = ev.target as HTMLImageElement;
+    this.beforeNatural.set({ w: img.naturalWidth, h: img.naturalHeight });
+  }
+
+  /** Pipette : clic dans l'image « Après » -> coordonnées normalisées. */
+  pick(ev: PointerEvent): void {
+    if (!this.store.pipette()) return;
+    const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = (ev.clientX - r.left) / r.width;
+    const y = (ev.clientY - r.top) / r.height;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+    void this.store.pickWb(x, y, !this.cropMode());
   }
 
   // --- rideau avant/après ---------------------------------------------------

@@ -12,44 +12,62 @@ import math
 import cv2
 import numpy as np
 
-from .settings import Aspect, BaseSettings, CropRect, EditSettings, GeometrySettings
+from dataclasses import dataclass
+from typing import Callable
 
-LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)  # Rec. 709, linéaire
+from . import adjust, rawprofile
+from . import colormath as cm
+from .luts import apply_lut
+from .settings import Aspect, CropRect, EditSettings, GeometrySettings
 
 
-# --- module « Réglages de base » -------------------------------------------
+@dataclass
+class Source:
+    """Image à retoucher et ce qu'on sait d'elle."""
 
-def apply_base(img: np.ndarray, s: BaseSettings) -> np.ndarray:
-    if s.is_default():
-        return img
-    out = img.astype(np.float32, copy=True)
+    image: np.ndarray  # SDR, P3 linéaire
+    gain: np.ndarray | None = None  # rapport HDR / SDR (carte de gain d'iPhone)
+    kind: str = "jpeg"
+    raw_fit: dict | None = None  # profil « Auto » calé sur le JPEG de l'appareil
 
-    if s.temperature or s.tint:
-        t, g = s.temperature / 100.0, s.tint / 100.0
-        gains = np.array(
-            [2 ** (0.35 * t), 2 ** (-0.25 * g), 2 ** (-0.35 * t)], dtype=np.float32
-        )
-        gains /= float(gains @ LUMA)  # luminance constante
-        out *= gains
 
-    if s.exposure:
-        out *= 2.0 ** (s.exposure / 50.0)  # ±2 IL
+@dataclass
+class Rendered:
+    image: np.ndarray  # SDR, P3 linéaire, 0..1
+    gain: np.ndarray | None = None  # à multiplier par `image` pour la version HDR
 
-    if s.contrast:
-        # courbe en S douce dans l'espace perceptuel, centrée sur le gris moyen
-        c = s.contrast / 100.0
-        v = np.clip(out, 0, None) ** (1 / 2.2)
-        hi = np.clip(v, 0, 1)
-        smooth = hi * hi * (3 - 2 * hi)
-        v = np.where(v <= 1, v + c * (smooth - hi), v)
-        out = np.clip(v, 0, None) ** 2.2
+    def hdr(self) -> np.ndarray | None:
+        return None if self.gain is None else (self.image * self.gain[..., None]).astype(np.float32)
 
-    if s.saturation:
-        y = out @ LUMA
-        out = y[..., None] + (out - y[..., None]) * (1 + s.saturation / 100.0)
-        out = np.clip(out, 0, None)
 
-    return out.astype(np.float32, copy=False)
+_lut_provider: Callable[[str], tuple | None] = lambda _lid: None
+
+
+def set_lut_provider(fn: Callable[[str], tuple | None]) -> None:
+    global _lut_provider
+    _lut_provider = fn
+
+
+# --- couleur et tonalité ------------------------------------------------------------
+
+def apply_color_modules(img: np.ndarray, s: EditSettings, kind: str = "jpeg", raw_fit: dict | None = None) -> np.ndarray:
+    out = adjust.apply_wb(img, s.wb)
+    out = adjust.apply_exposure(out, s.light.exposure)
+    if kind == "raw":
+        out = rawprofile.apply_profile(out, rawprofile.resolve(s.light.profile, raw_fit))
+    out = adjust.apply_noise_reduction(out, s.detail)
+    out = adjust.apply_tone(out, s.light)
+    out = adjust.apply_color_grading(out, s.color, s.grading)
+    out = adjust.apply_curves(out, s.curves)
+    if s.look.lut_id and s.look.amount > 0:
+        table = _lut_provider(s.look.lut_id)
+        if table is not None:
+            out = apply_lut(out, *table, s.look.amount)
+    if out is not img:
+        out = cm.fit_gamut(out)
+    out = adjust.apply_sharpen(out, s.detail)
+    out = adjust.apply_grain(out, s.grain)
+    return out
 
 
 # --- module « Recadrage et rotation » --------------------------------------
@@ -133,11 +151,24 @@ def apply_geometry(img: np.ndarray, g: GeometrySettings, *, do_crop: bool = True
 
 # --- rendu complet ----------------------------------------------------------
 
-def render(img: np.ndarray, s: EditSettings, *, do_crop: bool = True) -> np.ndarray:
-    """Applique tous les modules, dans l'ordre : couleur, puis géométrie."""
-    out = apply_base(img, s.base)
-    out = apply_geometry(out, s.geometry, do_crop=do_crop)
-    return np.clip(out, 0.0, 1.0)
+def render_full(src: Source | np.ndarray, s: EditSettings, *, do_crop: bool = True) -> Rendered:
+    """Applique tous les modules, dans l'ordre : couleur, puis géométrie (carte de gain comprise)."""
+    if not isinstance(src, Source):
+        src = Source(src)
+    out = apply_color_modules(src.image, s, src.kind, src.raw_fit)
+    out = np.clip(out, 0.0, 1.0)
+    gain = src.gain
+    if gain is None:
+        return Rendered(apply_geometry(out, s.geometry, do_crop=do_crop))
+    h, w = out.shape[:2]
+    if gain.shape[:2] != (h, w):
+        gain = cv2.resize(gain, (w, h), interpolation=cv2.INTER_LINEAR)
+    both = apply_geometry(np.dstack([out, gain]), s.geometry, do_crop=do_crop)
+    return Rendered(np.ascontiguousarray(both[..., :3]), np.ascontiguousarray(both[..., 3]))
+
+
+def render(src: Source | np.ndarray, s: EditSettings, *, do_crop: bool = True) -> np.ndarray:
+    return render_full(src, s, do_crop=do_crop).image
 
 
 def social_crop(img: np.ndarray, ratio_name: str) -> np.ndarray:

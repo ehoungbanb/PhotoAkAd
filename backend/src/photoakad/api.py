@@ -12,13 +12,15 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import apple, pipeline
 from .catalog import Catalog
 from .config import PROXY_SIZE, Paths, default_paths
-from .export import ExportOptions, start_export
+from .export import ExportOptions, default_dest, start_export
 from .jobs import JobManager
 from .library import Library
+from .luts import LutError, Luts
 from .presets import Presets
-from .settings import MODULES, EditSettings, merge_modules
+from .settings import HUES, MODULES, EditSettings, merge_modules
 
 NO_CACHE = {"Cache-Control": "no-store"}
 
@@ -44,6 +46,28 @@ class PreviewRequest(BaseModel):
     size: int = Field(PROXY_SIZE, ge=0, le=8192)
     crop: bool = True
     avant: bool = False
+    entier: bool = False  # avec « avant » : photo d'origine entière, sans recadrage
+    hdr: bool = False
+
+
+class SettingsBody(BaseModel):
+    settings: EditSettings
+
+
+class PipetteRequest(BaseModel):
+    settings: EditSettings
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+    crop: bool = True
+
+
+class HarmonizeRequest(BaseModel):
+    reference_id: str
+    photo_ids: list[str]
+
+
+class PathBody(BaseModel):
+    path: str
 
 
 class HistoryMove(BaseModel):
@@ -75,8 +99,10 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
     jobs = JobManager()
     library = Library(paths, catalog, jobs)
     presets = Presets(paths.presets)
+    luts = Luts(paths.luts)
+    pipeline.set_lut_provider(luts.table)
 
-    app = FastAPI(title="PhotoAKAD", version="0.1.0")
+    app = FastAPI(title="PhotoAKAD", version="0.2.0")
     app.state.catalog, app.state.jobs, app.state.library = catalog, jobs, library
 
     def photo_or_404(pid: str) -> dict:
@@ -101,24 +127,32 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
             "version": app.version,
             "home": str(paths.home),
             "modules": MODULES,
+            "hues": list(HUES),
             "defaults": EditSettings().model_dump(),
+            "hdr": apple.available(),
         }
 
-    @app.post("/api/fs/choisir-dossier")
-    def choose_folder() -> dict:
-        """Ouvre le sélecteur de dossier natif de macOS."""
+    def _osascript(script: str) -> dict:
         if sys.platform != "darwin":
             raise HTTPException(501, "Sélecteur natif disponible sur macOS uniquement")
-        script = 'POSIX path of (choose folder with prompt "Choisis un dossier")'
         res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
         if res.returncode != 0:
             return {"path": None}
         return {"path": res.stdout.strip()}
 
+    @app.post("/api/fs/choisir-dossier")
+    def choose_folder() -> dict:
+        """Ouvre le sélecteur de dossier natif de macOS."""
+        return _osascript('POSIX path of (choose folder with prompt "Choisis un dossier")')
+
+    @app.post("/api/fs/choisir-lut")
+    def choose_lut() -> dict:
+        return _osascript('POSIX path of (choose file with prompt "Choisis une LUT (.cube)")')
+
     # --- collections ----------------------------------------------------------
     @app.get("/api/collections")
     def list_collections() -> list[dict]:
-        return catalog.collections()
+        return [{**c, "export_dir": str(default_dest(paths.home, c["name"]))} for c in catalog.collections()]
 
     @app.post("/api/collections/import")
     def import_folder(req: ImportRequest) -> dict:
@@ -159,17 +193,44 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
         return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "max-age=31536000"})
 
     @app.get("/api/photos/{pid}/apercu")
-    def preview_saved(pid: str, avant: bool = False, size: int = PROXY_SIZE, crop: bool = True) -> Response:
+    def preview_saved(
+        pid: str, avant: bool = False, entier: bool = False, size: int = PROXY_SIZE, crop: bool = True, hdr: bool = False
+    ) -> Response:
         photo_or_404(pid)
-        data = library.render_jpeg(pid, None, before=avant, size=size, do_crop=crop)
+        data = library.render_jpeg(pid, None, before=avant, whole=entier, size=size, do_crop=crop, hdr=hdr)
         return Response(data, media_type="image/jpeg", headers=NO_CACHE)
 
     @app.post("/api/photos/{pid}/apercu")
     def preview_live(pid: str, req: PreviewRequest) -> Response:
         """Aperçu de réglages non enregistrés (pendant qu'on bouge un curseur)."""
         photo_or_404(pid)
-        data = library.render_jpeg(pid, req.settings, before=req.avant, size=req.size, do_crop=req.crop)
+        data = library.render_jpeg(
+            pid, req.settings, before=req.avant, whole=req.entier, size=req.size, do_crop=req.crop, hdr=req.hdr
+        )
         return Response(data, media_type="image/jpeg", headers=NO_CACHE)
+
+    @app.get("/api/photos/{pid}/source")
+    def source_info(pid: str) -> dict:
+        """Ce que PhotoAKAD sait de l'original : HDR, RAW (profil calé sur l'appareil)."""
+        photo_or_404(pid)
+        meta = library.meta(pid)
+        fit = meta.get("raw_fit") or {}
+        return {
+            "kind": meta["kind"], "hdr": bool(meta.get("hdr")),
+            "raw_auto": bool(fit), "de_standard": fit.get("de_standard"), "de_auto": fit.get("de_auto"),
+        }
+
+    @app.post("/api/photos/{pid}/balance-auto")
+    def auto_balance(pid: str) -> dict:
+        photo_or_404(pid)
+        t, g = library.auto_wb(pid)
+        return {"temperature": t, "tint": g}
+
+    @app.post("/api/photos/{pid}/pipette")
+    def pipette(pid: str, req: PipetteRequest) -> dict:
+        photo_or_404(pid)
+        t, g = library.pick_wb(pid, req.settings, req.x, req.y, req.crop)
+        return {"temperature": t, "tint": g}
 
     @app.put("/api/photos/{pid}/reglages")
     def save_settings(pid: str, req: SaveRequest) -> dict:
@@ -205,8 +266,52 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
 
     @app.delete("/api/presets/{preset_id}")
     def delete_preset(preset_id: str) -> dict:
-        presets.delete(preset_id)
+        try:
+            presets.delete(preset_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
+
+    # --- LUT ------------------------------------------------------------------------
+    @app.get("/api/luts")
+    def list_luts() -> list[dict]:
+        return luts.all()
+
+    @app.post("/api/luts")
+    def add_lut(req: PathBody) -> dict:
+        try:
+            return luts.add(Path(req.path))
+        except (LutError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/api/luts/{lid}")
+    def delete_lut(lid: str) -> dict:
+        luts.delete(lid)
+        return {"ok": True}
+
+    # --- cohérence du lot ----------------------------------------------------------
+    @app.post("/api/harmoniser")
+    def harmonize(req: HarmonizeRequest) -> dict:
+        """Même couleur et même luminosité de fond que la photo de référence."""
+        ref = photo_or_404(req.reference_id)
+        target, ref_bg = library.background(req.reference_id, catalog.settings(req.reference_id))
+        targets = [pid for pid in req.photo_ids if pid != req.reference_id and catalog.photo(pid)]
+        label = f"Harmonisé sur {ref['filename']}"
+
+        def one(pid: str) -> dict:
+            new, de, reliable = library.match_background(
+                pid, catalog.settings(pid), target, ("wb.temperature", "wb.tint", "light.exposure")
+            )
+            catalog.save_settings(pid, new, label)
+            library.write_thumb(pid)
+            return {"id": pid, "filename": catalog.photo(pid)["filename"], "ecart": round(de, 2), "fiable": reliable}
+
+        results = list(jobs.pool.map(one, targets))
+        return {
+            "reference": {"id": ref["id"], "lab": [round(float(v), 2) for v in target], "fiable": ref_bg.reliable},
+            "updated": targets,
+            "results": results,
+        }
 
     @app.post("/api/appliquer")
     def apply(req: ApplyRequest) -> dict:
@@ -222,6 +327,7 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
             source = EditSettings.model_validate({**EditSettings().model_dump(), **preset["modules"]})
             label = f"Preset « {preset['name']} »"
         else:
+            preset = None
             src = photo_or_404(req.source_id)
             available = list(MODULES)
             source = catalog.settings(req.source_id)
@@ -230,19 +336,28 @@ def create_app(paths: Paths | None = None, static_dir: Path | None = None) -> Fa
         if not modules:
             raise HTTPException(400, "Aucun module à appliquer.")
         targets = [pid for pid in req.photo_ids if pid != req.source_id and catalog.photo(pid)]
+        goal = (preset or {}).get("target") if req.preset_id else None
+        if goal and not all(k.split(".")[0] in modules for k in goal["keys"]):
+            goal = None  # le calage du fond n'a de sens qu'avec ses modules
 
-        def one(pid: str) -> None:
-            catalog.save_settings(pid, merge_modules(catalog.settings(pid), source, modules), label)
+        def one(pid: str) -> dict | None:
+            new = merge_modules(catalog.settings(pid), source, modules)
+            info = None
+            if goal:
+                new, de, reliable = library.match_background(pid, new, goal["background_lab"], tuple(goal["keys"]))
+                info = {"id": pid, "ecart": round(de, 2), "fiable": reliable}
+            catalog.save_settings(pid, new, label)
             library.write_thumb(pid)
+            return info
 
-        list(jobs.pool.map(one, targets))  # list() : attend la fin et remonte les erreurs
-        return {"updated": targets, "modules": modules}
+        infos = list(jobs.pool.map(one, targets))  # list() : attend la fin et remonte les erreurs
+        return {"updated": targets, "modules": modules, "fond": [i for i in infos if i]}
 
     # --- export & tâches ------------------------------------------------------
     @app.post("/api/export")
     def export(req: ExportRequest) -> dict:
         try:
-            job = start_export(catalog, jobs, req.photo_ids, req.options)
+            job = start_export(library, jobs, req.photo_ids, req.options)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return job.to_dict()
