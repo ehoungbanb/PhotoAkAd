@@ -113,11 +113,12 @@ def p3_to_lab(img: np.ndarray) -> np.ndarray:
 
 
 def lab_to_p3(lab: np.ndarray) -> np.ndarray:
-    lab = np.asarray(lab, np.float64).reshape(-1, 3)
-    fy = (lab[:, 0] + 16) / 116
-    f = np.stack([fy + lab[:, 1] / 500, fy, fy - lab[:, 2] / 200], 1)
+    shape = np.shape(lab)
+    flat = np.asarray(lab, np.float64).reshape(-1, 3)
+    fy = (flat[:, 0] + 16) / 116
+    f = np.stack([fy + flat[:, 1] / 500, fy, fy - flat[:, 2] / 200], 1)
     xyz = np.where(f > 6 / 29, f ** 3, 3 * (6 / 29) ** 2 * (f - 4 / 29)) * D65
-    return (xyz @ XYZ_TO_P3.T).reshape(np.shape(lab))
+    return (xyz @ XYZ_TO_P3.T).reshape(shape)
 
 
 def delta_e2000(lab1: np.ndarray, lab2: np.ndarray) -> np.ndarray:
