@@ -135,81 +135,103 @@ def makeup_guard(e: np.ndarray, z: FaceCrop) -> np.ndarray:
     return 1 - np.clip(_g(big.astype(np.float32), 0.01 * fw), 0, 1)
 
 
-def _bands(e: np.ndarray, hard: np.ndarray, fw: float):
-    """Trois bandes : grain + pores (gardés), marbrures (lissées), forme et lumière."""
-    bp = _mblur(e, hard, 0.009 * fw)  # au-dessus : grain et pores, jamais lissés
-    b2 = _mblur(e, hard, 0.03 * fw)
-    return bp, b2
+def _lab_luminance(encoded: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Décompose le P3 linéaire en CIE Lab D65. a* et b* sont conservés séparément."""
+    lab = cm.p3_to_lab(cm.decode(np.clip(encoded, 0, None))).astype(np.float32)
+    return lab[..., 0], lab[..., 1], lab[..., 2]
 
 
-def keep_saturation(before: np.ndarray, after: np.ndarray, mask: np.ndarray, fw: float) -> np.ndarray:
-    """Une peau qu'on éclaircit garde sa saturation (sinon elle devient grise, surtout une peau
-    foncée) : la chroma suit la luminosité. On ne fait que rendre la couleur perdue, jamais plus."""
-    sig = 0.004 * fw
-    lb = cm.p3_to_oklab(cm.decode(np.clip(fast_blur(before, sig), 0, 1)))
-    la = cm.p3_to_oklab(cm.decode(np.clip(fast_blur(after, sig), 0, 1)))
-    sat_b = np.hypot(lb[..., 1], lb[..., 2]) / np.maximum(lb[..., 0], 1e-3)
-    sat_a = np.hypot(la[..., 1], la[..., 2]) / np.maximum(la[..., 0], 1e-3)
-    # rendu partiel (racine) et plafonné : une ombre éclaircie qui garderait toute sa saturation vire à l'orange
-    gain = np.clip(np.sqrt(sat_b / np.maximum(sat_a, 1e-4)), 1, 1.2)
-    gain = 1 + mask * (gain - 1)
-    lab = cm.p3_to_oklab(cm.decode(np.clip(after, 0, None)))
-    lab[..., 1:] *= gain[..., None]
-    return cm.encode(np.clip(cm.oklab_to_p3(lab), 0, None)).astype(np.float32)
+def _from_lab_luminance(L: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Reconstruit l'image en ne modifiant que L* ; chroma d'origine inchangée."""
+    lab = np.stack([L, a, b], axis=-1).astype(np.float64)
+    return cm.encode(np.maximum(cm.lab_to_p3(lab), 0)).astype(np.float32)
+
+
+def _bands(L: np.ndarray, hard: np.ndarray, fw: float):
+    """Séparation L* uniquement : forme, irrégularités moyennes, pores/grain."""
+    mid_base = _mblur(L, hard, max(0.8, 0.009 * fw))
+    low = _mblur(L, hard, max(1.0, 0.03 * fw))
+    fine = L - mid_base
+    middle = mid_base - low
+    return low, middle, fine
+
+
+def _repair_blemishes_L(L: np.ndarray, mask: np.ndarray, hard: np.ndarray, fw: float) -> np.ndarray:
+    """Répare chaque imperfection séparément par reconstruction depuis sa peau voisine."""
+    binary = (mask > 0.18).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
+    repaired = L.copy()
+    radius = max(2.0, 0.008 * fw)
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        if area < 2:
+            continue
+        pad = max(3, int(0.012 * fw))
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(L.shape[1], x + w + pad), min(L.shape[0], y + h + pad)
+        local_mask = (labels[y0:y1, x0:x1] == i).astype(np.uint8)
+        # Inpainting scalaire : seules les valeurs L* sont reconstruites depuis l'anneau voisin.
+        local = repaired[y0:y1, x0:x1].astype(np.float32)
+        healed = cv2.inpaint(local, local_mask, radius, cv2.INPAINT_TELEA)
+        alpha = np.clip(mask[y0:y1, x0:x1], 0, 1)
+        alpha *= (hard[y0:y1, x0:x1] > 0.2)
+        repaired[y0:y1, x0:x1] = local * (1 - alpha) + healed * alpha
+    return repaired
 
 
 def skin_core(e: np.ndarray, skin: np.ndarray, support: np.ndarray, fw: float, s: Skin,
               exclude: np.ndarray | None = None, middle=None) -> np.ndarray:
-    """Imperfections, lissage, texture, brillance, éclat, teint : commun au visage et au corps.
-    `middle(out, hard)` insère les réglages propres au visage (rides, cernes)."""
+    """Retouche de peau en CIE Lab : seules les valeurs L* changent, a*/b* restent d'origine.
+
+    Les trois bandes sont calculées sur L* : la forme et les pores/grain sont conservés ;
+    seule la bande moyenne (irrégularités) est atténuée. Les imperfections sont réparées
+    individuellement sur L* à partir des pixels de peau voisins.
+    """
     hard = (support > 0.4).astype(np.float32) + 1e-3
-    b1 = _mblur(e, hard, 0.0035 * fw)
-    fine = e - b1
-    out = e.copy()
+    L, a, b = _lab_luminance(e)
+    original_L = L.copy()
+    out_L = L.copy()
 
     if s.blemishes:
         m = blemish_mask(e, support, fw, s.blemishes / 100, s.keep_moles, exclude)
-        yb = _y(b1)
-        not_shiny = (yb < 1.12 * _mblur(yb, hard, 0.03 * fw)).astype(np.float32)
-        fill = _mblur(b1, hard * (1 - (m > 0.05)) * not_shiny, 0.02 * fw)
-        healed = fill + fine
-        out = out + m[..., None] * (healed - out)
-        b1 = b1 + m[..., None] * (fill - b1)
+        out_L = _repair_blemishes_L(out_L, m, hard, fw)
 
     if s.smooth or s.texture:
-        bp, b2 = _bands(out, hard, fw)
-        mid = bp - b2  # marbrures, rougeurs, petites bosses : pas les pores
-        a = 0.85 * s.smooth / 100
-        t = 0.6 * s.texture / 100
-        # les grands écarts (maquillage marqué, narines, plis du visage) sont épargnés
-        keep = np.exp(-(np.abs(_y(mid)) / 0.06) ** 2)[..., None]
-        out = out + skin[..., None] * (-a * keep * mid + t * fine)
+        low, mid, fine = _bands(out_L, hard, fw)
+        # Le lissage ne touche que la bande moyenne. Les pores et le grain (fine) sont intacts.
+        amount = 0.85 * s.smooth / 100
+        keep = np.exp(-((np.abs(mid) / 5.0) ** 2))
+        out_L = low + mid * (1 - amount * keep) + fine
+        # Le curseur Texture renforce légèrement la bande fine, sans la flouter.
+        if s.texture:
+            out_L += (s.texture / 100) * 0.25 * fine
 
     if middle is not None:
-        out = middle(out, hard)
+        # Les réglages localisés historiques opèrent sur L* seulement.
+        tmp = _from_lab_luminance(out_L, a, b)
+        adjusted = middle(tmp, hard)
+        out_L, _, _ = _lab_luminance(adjusted)
 
     if s.shine:
-        y1, y2 = _y(b1), _y(_mblur(out, hard, 0.06 * fw))
-        lab = cm.p3_to_oklab(cm.decode(np.clip(b1, 0, 1)))
-        chroma = np.hypot(lab[..., 1], lab[..., 2])
-        spec = np.clip((y1 / np.maximum(y2, 1e-3) - 1.05) / 0.15, 0, 1) * np.clip(1 - chroma / 0.09, 0.2, 1) * skin
-        target = _mblur(out, hard * (1 - spec), 0.05 * fw)
-        out = out + (s.shine / 100) * 0.85 * spec[..., None] * (target - b1)
+        local = _mblur(out_L, hard, max(1.0, 0.06 * fw))
+        spec = np.clip((out_L / np.maximum(local, 1e-3) - 1.05) / 0.15, 0, 1) * skin
+        target = _mblur(out_L, hard * (1 - spec), max(1.0, 0.05 * fw))
+        out_L += (s.shine / 100) * 0.85 * spec * (target - out_L)
 
-    if s.glow or s.even:
-        low = _mblur(out, hard, 0.04 * fw)
-        lab = cm.p3_to_oklab(cm.decode(np.clip(low, 0, None)))
-        if s.even:
-            mean_ab = np.average(lab[..., 1:].reshape(-1, 2), axis=0, weights=skin.ravel() + 1e-6)
-            dev = mean_ab - lab[..., 1:]
-            gentle = np.exp(-(np.hypot(dev[..., 0], dev[..., 1]) / 0.035) ** 2)[..., None]  # maquillage épargné
-            lab[..., 1:] += (s.even / 100) * 0.6 * gentle * dev
-        if s.glow:
-            lab[..., 0] += (s.glow / 100) * 0.05 * (1 - lab[..., 0])
-        new_low = cm.encode(np.clip(cm.oklab_to_p3(lab), 0, None))
-        out = out + skin[..., None] * (new_low - low)
-    return keep_saturation(e, out, np.clip(support * 1.5, 0, 1), fw)
+    if s.glow:
+        out_L += (s.glow / 100) * 0.05 * (100 - out_L) * skin
 
+    if s.even:
+        low = _mblur(out_L, hard, max(1.0, 0.04 * fw))
+        mean = float(np.average(low, weights=skin + 1e-6))
+        delta = mean - low
+        gentle = np.exp(-((np.abs(delta) / 8.0) ** 2))
+        out_L += (s.even / 100) * 0.18 * gentle * delta * skin
+
+    # Fondu spatial doux, mais aucune modification de a* ou b*.
+    alpha = np.clip(support * 1.5, 0, 1)
+    final_L = original_L + alpha * (out_L - original_L)
+    return _from_lab_luminance(final_L, a, b)
 
 def apply_skin(e: np.ndarray, z: FaceCrop, s: Skin) -> np.ndarray:
     fw = z.fw
